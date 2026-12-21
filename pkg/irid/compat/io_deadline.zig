@@ -292,7 +292,7 @@ pub const DeadlineWriter = struct {
     err: ?Error = null,
     interface: Io.Writer,
 
-    pub const Error = Io.Operation.NetWrite.Error || Io.Cancelable || error{ Timeout };
+    pub const Error = Io.Operation.NetWrite.Error || Io.Cancelable || error{Timeout};
 
     pub fn init(stream: net.Stream, io: Io, buffer: []u8) DeadlineWriter {
         return .{

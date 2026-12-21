@@ -174,7 +174,7 @@ fn parseStatusLine(line: []const u8) std.http.Status {
     const rest = line[sp1 + 1 ..];
     const code_str = if (std.mem.findScalar(u8, rest, ' ')) |sp2| rest[0..sp2] else rest;
     const code = std.fmt.parseInt(u10, code_str, 10) catch return .ok;
-    return @enumFromInt(code);
+    return @fromBackingInt(@intCast(code));
 }
 
 test "testing.perform round-trips GET/POST with headers, body, arena values, and keep-alive" {

@@ -248,7 +248,7 @@ pub const Router = struct {
             }
 
             const table = if (is_wildcard) &node.wildcard_methods else &node.methods;
-            const slot = &table[@intFromEnum(route.method)];
+            const slot = &table[@backingInt(route.method)];
             if (slot.* != null) return error.DuplicateRoute;
             slot.* = entry;
             if (is_wildcard) {
@@ -565,11 +565,11 @@ fn lookupRoute(
     param_len: usize,
     wildcard_value: ?[]const u8,
 ) ?MatchResult {
-    if (table[@intFromEnum(method)]) |entry| {
+    if (table[@backingInt(method)]) |entry| {
         return .{ .found = buildFound(entry, param_values, param_len, wildcard_value) };
     }
     if (method == .HEAD) {
-        if (table[@intFromEnum(std.http.Method.GET)]) |entry| {
+        if (table[@backingInt(std.http.Method.GET)]) |entry| {
             return .{ .found = buildFound(entry, param_values, param_len, wildcard_value) };
         }
     }

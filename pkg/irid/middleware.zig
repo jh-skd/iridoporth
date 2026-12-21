@@ -125,7 +125,7 @@ pub fn logger(config: *const LoggerConfig) Middleware {
                     log.info("{s} {s} {d} {d}B {d}ns", .{
                         @tagName(entry.method),
                         entry.path,
-                        @intFromEnum(entry.status),
+                        @backingInt(entry.status),
                         entry.bytes_written,
                         entry.duration_ns,
                     });
