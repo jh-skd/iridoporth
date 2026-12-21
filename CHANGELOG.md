@@ -2,6 +2,24 @@
 
 按 commit hash 倒序记录对外用法、配置、行为变更与重要限制（首个 tag 前无发布段）。
 
+## `c697bdf`
+
+- `Server` 新增 `ConfigError.InvalidConfig` 校验与 `read_body_timeout_ms`（默认 `15_000`）；写超时改为首写懒激活以避开慢 handler 计算耗时
+- `Server` 停机改用单一 `ShutdownSignal` 状态与 `active_connections` + `drained_event`（满载 `concurrent_limit == max_connections` 时不再跳过宽限期），移除 `ShutdownCloseWriter`
+- `Server` 与 `testing.perform` 统一作为错误传播最终边界：取消/断连不再误发 `200 OK`；`testing.TestResponse` 补充 `headers_sent` 与 `err`
+
+## `3cef630`
+
+- `Router` 新增顶层 `useFallback(mw)` 责任链（仅在 `.not_found` 时按 `global -> fallback -> not_found` 执行）；`CompiledRouter.serveRequest` 改为 `anyerror!void` 传播错误
+- `middleware.recoveryWith` 重抛 `Canceled` / `BrokenPipe` / `ConnectionResetByPeer` / `WriteFailed`；`middleware.logger` 的 `LogEntry` 新增 `err` 并捕获重抛下游错误
+- `AssetIndex.build` 打开 `root_path` 自身改为允许符号链接（内部子目录与文件仍严格禁用 `follow_symlinks = false`）；`AssetStore` 新增 `tryServePath`、`serveWildcard`、`serveMiddleware` 与 `spaFallbackMiddleware`，修复未命中路径误返 `405`
+
+## `b9d057f`
+
+- `Response` 新增 `appendHeader` 与全构建模式 `HeadersAlreadySent` 防护，并支持直接注入只读 `shutdown_signal` 在 `sendHead` 写出 `connection: close`
+- `Next` 补充只读 `allocator()`；`bind` / `bindMiddleware` 明确 `LIFETIME` 显式生命周期注释
+- `Request.body_state`、`ShutdownSignal.state` 与 `compat/http_write.Framing` 收敛冗余 bool 标志；`DeadlineWriter` 支持 `armLazyTimeoutMs`
+
 ## `108f4ff`
 
 - 新增 `Server` 运行时（`ServerConfig`）：基于 `Io.Semaphore`（`accept` 前背压）与 `Io.Group.concurrent` 提供有界并发；按连接复用 `ArenaAllocator`（`arena_retain_limit`）；对超大头、畸形请求与未知 `Expect` 返回 `431` / `400` / `417` 并关闭连接；`shutdown()` 经 shutdown pipe 即时唤醒空闲 keep-alive 连接并在 `shutdown_grace_ms` 内等待或取消在途任务

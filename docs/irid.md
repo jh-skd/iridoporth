@@ -15,16 +15,16 @@
 ## 能力分层
 
 ### 核心基座
-- **路由与派发**（`Router`）：段级 Trie（静态 > 参数 `{name}` > 尾通配 `*`）与分组；公开纯查询 `CompiledRouter.match`；自动处理 `HEAD` 与 `405`（预填 RFC 9110 `Allow` 头），`404`/`405` 统一经过全局中间件
-- **扁平中间件管线**（`Handler` / `Middleware` / `Next`）：启动期 `compile()` 展平每路由中间件链，请求期零分配栈式推进
-- **HTTP/1.x 封装**（`Request` / `Response`）：全构建模式（含 Release）响应头 RFC 9110 校验、大小写无关 `Expect: 100-continue`、合规 `204`/`304`/`HEAD` 语义与有界 keep-alive 排空
-- **可控运行时**（`Server`）：`Io.Semaphore`（`accept` 前背压）+ `Io.Group.concurrent` 有界并发、绝对 deadline 读写超时、可瞬时唤醒空闲连接的宽限期优雅停机
+- **路由与派发**（`Router`）：段级 Trie（静态 > 参数 `{name}` > 尾通配 `*`）与分组；公开纯查询 `CompiledRouter.match`；提供顶层 `useFallback` 责任链（仅在 `.not_found` 时按 `global -> fallback -> not_found` 执行）；自动处理 `HEAD` 与 `405`（预填 RFC 9110 `Allow` 头），`404`/`405` 统一经过全局中间件；未捕获错误向调用方边界传播
+- **扁平中间件管线**（`Handler` / `Middleware` / `Next`）：启动期 `compile()` 展平每路由中间件链，请求期零分配栈式推进；绑定对象生命周期由调用方显式持有
+- **HTTP/1.x 封装**（`Request` / `Response`）：全构建模式（含 Release）响应头 RFC 9110 校验、`appendHeader` 多值头与 `HeadersAlreadySent` 写后保护、大小写无关 `Expect: 100-continue`、合规 `204`/`304`/`HEAD` 语义与有界 keep-alive 排空
+- **可控运行时**（`Server`）：`Server.init` 校验关键配置；`Io.Semaphore`（`accept` 前背压）+ `Io.Group.concurrent` 有界并发；拆分 `read_header_timeout_ms` / `read_body_timeout_ms` 并对响应采用首写懒触发 `write_timeout_ms`；零额外并发槽的 `active_connections` + `drained_event` 宽限期优雅停机，并统一在连接边界收口取消/断连/未捕获错误
 
 ### 协议兜底与便捷拓展
 - **默认协议处理器**（`defaults`）：极简 `404` 与 `405` 处理器，经 `RouterOptions` 显式默认且可完全替换
-- **工具中间件**（`middleware`）：按需装配的 `recovery`（`500` 安全兜底）、`logger`（栈快照路径防悬空）与可配 `securityHeaders`
-- **静态资源与 SPA 托管**（`static` / `mime`）：只读预索引（`follow_symlinks = false` + `resolve_beneath = true`）、调用方显式填表的空默认 `MimeTable` 白名单、强 `ETag`/`304`、按前缀可配 `Cache-Control`、双阈值内存/流式分层、基于 `Accept: text/html` HTTP 语义的 SPA 回退，以及支持无 UAF 原子切换的 `AssetStore`
-- **进程内测试工具**（`testing`）：基于 `std.Io.Reader`/`Writer` 的无网络请求测试驱动
+- **工具中间件**（`middleware`）：按需装配的 `recovery`（消费业务错回 `500`，重抛 `Canceled`/传输错）、`logger`（栈快照路径防悬空，记录 `LogEntry.err` 并重抛）与可配 `securityHeaders`；推荐顺序 `logger -> recovery -> securityHeaders`
+- **静态资源与 SPA 托管**（`static` / `mime`）：根目录支持软链切换（`root_path` 跟软链），内部子目录与文件严格禁用 `follow_symlinks = false` 并开启 `resolve_beneath = true`；调用方显式填表的空默认 `MimeTable` 白名单、强 `ETag`/`304`、按前缀可配 `Cache-Control`、双阈值内存/流式分层；提供 `tryServePath`、`serveWildcard`（前缀挂载）、`serveMiddleware` 与基于 `Accept: text/html` HTTP 语义的 `spaFallbackMiddleware`，以及支持无 UAF 原子切换的 `AssetStore`
+- **进程内测试工具**（`testing`）：基于 `std.Io.Reader`/`Writer` 的无网络请求测试驱动（透出 `headers_sent` 与 `err`）
 
 ## 显式不做
 
