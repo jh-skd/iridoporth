@@ -1,4 +1,10 @@
 //! Opt-in HTTP middleware extensions (recovery, structured request logging, security headers).
+//!
+//! Recommended mount order: `logger` -> `recovery` -> `securityHeaders`.
+//! `recovery` calls `res.resetDraft()` when turning pre-header errors into `500`,
+//! which intentionally clears draft headers (including those written by
+//! `securityHeaders`) so half-built business headers cannot leak into `500` responses.
+//! Mount `logger` outside `recovery` so converted `500` responses are logged as `500`.
 
 const std = @import("std");
 const handler_mod = @import("handler.zig");
@@ -36,12 +42,17 @@ pub fn recovery() Middleware {
 /// Recovery middleware that catches downstream errors without exposing internal
 /// error names to clients.
 ///
-/// - Client disconnects (`BrokenPipe`, `ConnectionResetByPeer`, `Canceled`) mark
-///   `res.keep_alive = false` and are neither reported as 500 nor logged.
+/// - Transport and cancellation errors (`Canceled`, `BrokenPipe`,
+///   `ConnectionResetByPeer`, `WriteFailed`) are re-thrown verbatim so callers
+///   (`Server` / `testing.perform`) handle abort/disconnect semantics and honor
+///   `std.Io` cancellation contracts.
 /// - Errors before headers are sent reset the draft response and emit a generic
 ///   `500 Internal Server Error`.
 /// - Errors after headers are sent preserve already-emitted bytes and set
 ///   `res.keep_alive = false` per RFC 9112 §9.6.
+///
+/// LIFETIME: `config` must outlive any `CompiledRouter` and `Server` using this
+/// middleware. Do not pass the address of a local variable from a builder function.
 pub fn recoveryWith(config: *const RecoveryConfig) Middleware {
     return handler_mod.bindMiddleware(config, struct {
         fn call(cfg: *const RecoveryConfig, req: *Request, res: *Response, next: *Next) anyerror!void {
@@ -52,9 +63,9 @@ pub fn recoveryWith(config: *const RecoveryConfig) Middleware {
             const path_snapshot = sanitizePath(req.path, &path_buf);
 
             next.call(req, res) catch |err| {
-                if (isClientDisconnect(err)) {
+                if (isTransportOrCancel(err)) {
                     res.keep_alive = false;
-                    return;
+                    return err;
                 }
 
                 if (cfg.on_error) |cb| {
@@ -88,6 +99,7 @@ pub const LogEntry = struct {
     status: std.http.Status,
     bytes_written: u64,
     duration_ns: i96,
+    err: ?anyerror = null,
 };
 
 pub const LoggerConfig = struct {
@@ -102,6 +114,10 @@ pub const LoggerConfig = struct {
 /// query string stripped and control bytes escaped) into a stack buffer BEFORE
 /// invoking `next.call`, so handlers that call `readBodyAlloc` / `bodyReader`
 /// and invalidate `req.path` never cause use-after-invalidation.
+/// Captures any downstream error into `LogEntry.err` and re-throws it.
+///
+/// LIFETIME: `config` must outlive any `CompiledRouter` and `Server` using this
+/// middleware. Do not pass the address of a local variable from a builder function.
 pub fn logger(config: *const LoggerConfig) Middleware {
     return handler_mod.bindMiddleware(config, struct {
         fn call(cfg: *const LoggerConfig, req: *Request, res: *Response, next: *Next) anyerror!void {
@@ -109,6 +125,7 @@ pub fn logger(config: *const LoggerConfig) Middleware {
             var path_buf: [max_logged_path_len]u8 = undefined;
             const path_snapshot = sanitizePath(req.path, &path_buf);
             const start = std.Io.Clock.awake.now(cfg.io);
+            var caught_err: ?anyerror = null;
 
             defer {
                 const elapsed = start.untilNow(cfg.io, .awake).nanoseconds;
@@ -118,9 +135,18 @@ pub fn logger(config: *const LoggerConfig) Middleware {
                     .status = res.status_code,
                     .bytes_written = res.bytes_written,
                     .duration_ns = elapsed,
+                    .err = caught_err,
                 };
                 if (cfg.log_fn) |cb| {
                     cb(cfg.ctx, entry);
+                } else if (entry.err) |e| {
+                    log.info("{s} {s} err={s} {d}B {d}ns", .{
+                        @tagName(entry.method),
+                        entry.path,
+                        @errorName(e),
+                        entry.bytes_written,
+                        entry.duration_ns,
+                    });
                 } else {
                     log.info("{s} {s} {d} {d}B {d}ns", .{
                         @tagName(entry.method),
@@ -132,7 +158,10 @@ pub fn logger(config: *const LoggerConfig) Middleware {
                 }
             }
 
-            return next.call(req, res);
+            next.call(req, res) catch |err| {
+                caught_err = err;
+                return err;
+            };
         }
     }.call);
 }
@@ -154,6 +183,9 @@ pub fn defaultSecurityHeaders() Middleware {
 }
 
 /// Sets configured non-null security headers before invoking `next.call`.
+///
+/// LIFETIME: `config` must outlive any `CompiledRouter` and `Server` using this
+/// middleware. Do not pass the address of a local variable from a builder function.
 pub fn securityHeaders(config: *const SecurityHeadersConfig) Middleware {
     return handler_mod.bindMiddleware(config, struct {
         fn call(cfg: *const SecurityHeadersConfig, req: *Request, res: *Response, next: *Next) anyerror!void {
@@ -174,11 +206,12 @@ pub fn securityHeaders(config: *const SecurityHeadersConfig) Middleware {
     }.call);
 }
 
-fn isClientDisconnect(err: anyerror) bool {
+fn isTransportOrCancel(err: anyerror) bool {
     return switch (err) {
         error.BrokenPipe,
         error.ConnectionResetByPeer,
         error.Canceled,
+        error.WriteFailed,
         => true,
         else => false,
     };
@@ -263,7 +296,7 @@ test "T7: logger snapshots and sanitizes path before readBodyAlloc invalidates r
             fn run(req: *Request, res: *Response, arena: std.mem.Allocator) !void {
                 const body = try req.readBodyAlloc(arena);
                 try testing.expectEqualStrings("payload", body);
-                try testing.expect(req.head_invalidated);
+                try testing.expect(req.body_state == .reading);
                 _ = res.status(.created);
                 try res.text("stored");
             }
@@ -402,8 +435,8 @@ test "T7: recovery hides internal errors, handles post-headers failure, and igno
         try testing.expectEqual(@as(usize, 1), cap.count);
     }
 
-    // 3. Client disconnect errors set keep_alive = false and do not trigger 500 or callback.
-    inline for ([_]anyerror{ error.BrokenPipe, error.ConnectionResetByPeer, error.Canceled }) |disc_err| {
+    // 3. Transport/cancellation errors are re-thrown verbatim without writing headers or invoking 500 callback.
+    inline for ([_]anyerror{ error.BrokenPipe, error.ConnectionResetByPeer, error.Canceled, error.WriteFailed }) |disc_err| {
         cap.count = 0;
         var in_r = std.Io.Reader.fixed(raw);
         var out_buf: [512]u8 = undefined;
@@ -419,12 +452,47 @@ test "T7: recovery hides internal errors, handles post-headers failure, and igno
             }
         }.run);
         var next: Next = .{ .middlewares = &mws, .handler = h, .arena = testing.allocator };
-        try next.call(&req, &res);
+        try testing.expectError(disc_err, next.call(&req, &res));
 
         try testing.expect(!res.keep_alive);
         try testing.expect(!res.headers_sent);
         try testing.expectEqual(@as(usize, 0), out_w.buffered().len);
         try testing.expectEqual(@as(usize, 0), cap.count);
+    }
+
+    // 4. logger captures downstream error in LogEntry.err and re-throws.
+    {
+        var seen_err: ?anyerror = null;
+        const LogCap = struct {
+            err_ptr: *?anyerror,
+            fn onLog(raw_ctx: ?*anyopaque, entry: LogEntry) void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                self.err_ptr.* = entry.err;
+            }
+        };
+        var lcap: LogCap = .{ .err_ptr = &seen_err };
+        const lcfg: LoggerConfig = .{
+            .io = testing.io,
+            .log_fn = LogCap.onLog,
+            .ctx = &lcap,
+        };
+        const lmws = [_]Middleware{ logger(&lcfg), recoveryWith(&cfg) };
+        var in_r = std.Io.Reader.fixed(raw);
+        var out_buf: [512]u8 = undefined;
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var server: std.http.Server = .init(&in_r, &out_w);
+        var http_req = try server.receiveHead();
+        var req = Request.init(&http_req, 64);
+        var res = Response.init(&out_w, req.version, req.method, true);
+
+        const h = handler_mod.handler(struct {
+            fn run(_: *Request, _: *Response) !void {
+                return error.Canceled;
+            }
+        }.run);
+        var next: Next = .{ .middlewares = &lmws, .handler = h, .arena = testing.allocator };
+        try testing.expectError(error.Canceled, next.call(&req, &res));
+        try testing.expectEqual(@as(?anyerror, error.Canceled), seen_err);
     }
 }
 

@@ -4,6 +4,7 @@ const std = @import("std");
 const path_mod = @import("path.zig");
 const mime = @import("mime.zig");
 const http_io = @import("http_io.zig");
+const handler_mod = @import("handler.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const max_norm_path_bytes = 4096;
@@ -51,8 +52,13 @@ pub const AssetIndex = struct {
     require_html_accept: bool,
     ref_count: std.atomic.Value(usize),
 
-    /// Walks `root_path` without following symlinks and builds an immutable
-    /// snapshot of regular files matching `config.mime_table`.
+    /// Walks `root_path` and builds an immutable snapshot of regular files
+    /// matching `config.mime_table`.
+    ///
+    /// Opening `root_path` itself follows symlinks (supporting symlinked release
+    /// directories such as `/data/content/current -> release-xxx` and macOS `/tmp`).
+    /// All child directories and files inside `root_dir` are strictly opened with
+    /// `follow_symlinks = false` (and `resolve_beneath = true` for regular files).
     pub fn build(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -60,9 +66,9 @@ pub const AssetIndex = struct {
         config: StaticConfig,
     ) !*AssetIndex {
         var root_dir = if (std.fs.path.isAbsolute(root_path))
-            try std.Io.Dir.openDirAbsolute(io, root_path, .{ .iterate = true, .follow_symlinks = false })
+            try std.Io.Dir.openDirAbsolute(io, root_path, .{ .iterate = true, .follow_symlinks = true })
         else
-            try std.Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true, .follow_symlinks = false });
+            try std.Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true, .follow_symlinks = true });
         errdefer root_dir.close(io);
 
         var entries: std.StringHashMapUnmanaged(AssetEntry) = .empty;
@@ -71,8 +77,10 @@ pub const AssetIndex = struct {
         var stack: std.ArrayList(WalkFrame) = .empty;
         defer {
             for (stack.items) |*frame| {
-                if (frame.owns_dir) frame.dir.close(io);
-                if (frame.owns_prefix) allocator.free(frame.rel_prefix);
+                if (frame.owned) {
+                    frame.dir.close(io);
+                    allocator.free(frame.rel_prefix);
+                }
             }
             stack.deinit(allocator);
         }
@@ -80,8 +88,7 @@ pub const AssetIndex = struct {
         try stack.append(allocator, .{
             .dir = root_dir,
             .rel_prefix = &.{},
-            .owns_dir = false,
-            .owns_prefix = false,
+            .owned = false,
             .iter = root_dir.iterate(),
         });
 
@@ -92,8 +99,10 @@ pub const AssetIndex = struct {
             const maybe_entry = try stack.items[top_idx].iter.next(io);
             const dir_entry = maybe_entry orelse {
                 var finished = stack.pop().?;
-                if (finished.owns_dir) finished.dir.close(io);
-                if (finished.owns_prefix) allocator.free(finished.rel_prefix);
+                if (finished.owned) {
+                    finished.dir.close(io);
+                    allocator.free(finished.rel_prefix);
+                }
                 continue;
             };
 
@@ -114,8 +123,7 @@ pub const AssetIndex = struct {
                     try stack.append(allocator, .{
                         .dir = child_dir,
                         .rel_prefix = child_prefix,
-                        .owns_dir = true,
-                        .owns_prefix = true,
+                        .owned = true,
                         .iter = child_dir.iterateAssumeFirstIteration(),
                     });
                 },
@@ -210,7 +218,17 @@ pub const AssetIndex = struct {
     }
 };
 
+/// Outcome returned by `AssetStore.tryServePath`.
+pub const ServeOutcome = enum {
+    served,
+    method_not_allowed,
+    not_found,
+};
+
 /// Thread-safe holder for hot-swappable immutable `AssetIndex` snapshots.
+///
+/// Directory index lookup requires a trailing slash (e.g., `/sub/` resolves
+/// `/sub/index.html`, whereas `/sub` returns `404`).
 pub const AssetStore = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
@@ -256,71 +274,125 @@ pub const AssetStore = struct {
         return idx;
     }
 
-    /// Serves a static asset for `GET` or `HEAD` requests using normalized path
-    /// lookup, ETag conditional validation, and in-memory or streamed delivery.
-    pub fn serve(self: *AssetStore, req: *http_io.Request, res: *http_io.Response) anyerror!void {
-        if (req.method != .GET and req.method != .HEAD) {
-            _ = res.status(.method_not_allowed);
-            _ = try res.setHeader("Allow", "GET, HEAD");
-            return res.text("Method Not Allowed\n");
-        }
-
+    /// Attempts to serve `raw_path` without writing anything on `.not_found` or
+    /// `.method_not_allowed`. Callers can compose this with fallback handlers.
+    pub fn tryServePath(
+        self: *AssetStore,
+        raw_path: []const u8,
+        req: *http_io.Request,
+        res: *http_io.Response,
+    ) anyerror!ServeOutcome {
         var norm_buf: [max_norm_path_bytes]u8 = undefined;
-        const norm_path = path_mod.normalizeStaticPath(req.path, &norm_buf) catch {
-            _ = res.status(.not_found);
-            return res.text("Not Found\n");
-        };
+        const norm_path = path_mod.normalizeStaticPath(raw_path, &norm_buf) catch return .not_found;
 
         const idx = self.acquire();
         defer idx.unref(self.io);
 
-        const entry = lookupEntry(idx, norm_path) orelse {
-            _ = res.status(.not_found);
-            return res.text("Not Found\n");
-        };
-        return serveEntry(idx, self.io, entry, req, res);
+        const entry = lookupEntry(idx, norm_path) orelse return .not_found;
+        if (req.method != .GET and req.method != .HEAD) return .method_not_allowed;
+
+        try serveEntry(idx, self.io, entry, req, res);
+        return .served;
+    }
+
+    /// Serves a static asset by `req.path`. Returns `405` + `Allow: GET, HEAD`
+    /// only when the asset exists and the method is unsupported; otherwise `404`.
+    pub fn serve(self: *AssetStore, req: *http_io.Request, res: *http_io.Response) anyerror!void {
+        switch (try self.tryServePath(req.path, req, res)) {
+            .served => {},
+            .method_not_allowed => try writeMethodNotAllowed(res),
+            .not_found => try writeNotFound(res),
+        }
+    }
+
+    /// Serves a static asset relative to the matched trailing wildcard parameter
+    /// (for prefix-mounted routes such as `r.get("/blog/*", irid.bind(&store, AssetStore.serveWildcard))`).
+    pub fn serveWildcard(self: *AssetStore, req: *http_io.Request, res: *http_io.Response) anyerror!void {
+        const tail = req.params.wildcard() orelse "";
+        var rel_buf: [max_norm_path_bytes]u8 = undefined;
+        if (tail.len + 1 > rel_buf.len) return writeNotFound(res);
+        rel_buf[0] = '/';
+        @memcpy(rel_buf[1 .. 1 + tail.len], tail);
+        switch (try self.tryServePath(rel_buf[0 .. 1 + tail.len], req, res)) {
+            .served => {},
+            .method_not_allowed => try writeMethodNotAllowed(res),
+            .not_found => try writeNotFound(res),
+        }
+    }
+
+    /// Fallback middleware for `Router.useFallback`: serves matching static files
+    /// (or `405` when the file exists with a non-`GET`/`HEAD` method), and delegates
+    /// misses to `next.call`.
+    ///
+    /// LIFETIME: `self` must outlive any `CompiledRouter` and `Server` using this middleware.
+    pub fn serveMiddleware(self: *AssetStore) handler_mod.Middleware {
+        return handler_mod.bindMiddleware(self, struct {
+            fn call(store: *AssetStore, req: *http_io.Request, res: *http_io.Response, next: *handler_mod.Next) anyerror!void {
+                switch (try store.tryServePath(req.path, req, res)) {
+                    .served => return,
+                    .method_not_allowed => return writeMethodNotAllowed(res),
+                    .not_found => return next.call(req, res),
+                }
+            }
+        }.call);
+    }
+
+    /// Fallback middleware for `Router.useFallback`: serves the root `index_file`
+    /// only for `GET`/`HEAD` requests (and `Accept` containing exact media-range
+    /// token `text/html` when `require_html_accept` is enabled); otherwise delegates
+    /// to `next.call`.
+    ///
+    /// LIFETIME: `self` must outlive any `CompiledRouter` and `Server` using this middleware.
+    pub fn spaFallbackMiddleware(self: *AssetStore) handler_mod.Middleware {
+        return handler_mod.bindMiddleware(self, struct {
+            fn call(store: *AssetStore, req: *http_io.Request, res: *http_io.Response, next: *handler_mod.Next) anyerror!void {
+                if (try store.tryServeSpaFallback(req, res)) return;
+                return next.call(req, res);
+            }
+        }.call);
     }
 
     /// Pure HTTP SPA fallback handler: serves the root `index_file` only for
     /// `GET`/`HEAD` requests (and, when `require_html_accept` is enabled, only
     /// when `Accept` contains the exact media-range token `text/html`).
     pub fn serveSpaFallback(self: *AssetStore, req: *http_io.Request, res: *http_io.Response) anyerror!void {
-        if (req.method != .GET and req.method != .HEAD) {
-            _ = res.status(.not_found);
-            return res.text("Not Found\n");
-        }
+        if (try self.tryServeSpaFallback(req, res)) return;
+        return writeNotFound(res);
+    }
+
+    fn tryServeSpaFallback(self: *AssetStore, req: *http_io.Request, res: *http_io.Response) anyerror!bool {
+        if (req.method != .GET and req.method != .HEAD) return false;
 
         const idx = self.acquire();
         defer idx.unref(self.io);
 
         if (idx.require_html_accept) {
-            const accept = req.header("accept") orelse {
-                _ = res.status(.not_found);
-                return res.text("Not Found\n");
-            };
-            if (!acceptsTextHtml(accept)) {
-                _ = res.status(.not_found);
-                return res.text("Not Found\n");
-            }
+            const accept = req.header("accept") orelse return false;
+            if (!acceptsTextHtml(accept)) return false;
         }
 
-        const index_url = idx.index_url_path orelse {
-            _ = res.status(.not_found);
-            return res.text("Not Found\n");
-        };
-        const entry = idx.entries.getPtr(index_url) orelse {
-            _ = res.status(.not_found);
-            return res.text("Not Found\n");
-        };
-        return serveEntry(idx, self.io, entry, req, res);
+        const index_url = idx.index_url_path orelse return false;
+        const entry = idx.entries.getPtr(index_url) orelse return false;
+        try serveEntry(idx, self.io, entry, req, res);
+        return true;
     }
 };
+
+fn writeNotFound(res: *http_io.Response) anyerror!void {
+    _ = res.status(.not_found);
+    return res.text("Not Found\n");
+}
+
+fn writeMethodNotAllowed(res: *http_io.Response) anyerror!void {
+    _ = res.status(.method_not_allowed);
+    _ = try res.setHeader("Allow", "GET, HEAD");
+    return res.text("Method Not Allowed\n");
+}
 
 const WalkFrame = struct {
     dir: std.Io.Dir,
     rel_prefix: []u8,
-    owns_dir: bool,
-    owns_prefix: bool,
+    owned: bool,
     iter: std.Io.Dir.Iterator,
 };
 
@@ -978,4 +1050,116 @@ test "T9: concurrent AssetStore hot-swap under multi-threaded readers has zero c
 
     try testing.expect(!ctx.failed.load(.acquire));
     try testing.expect(ctx.reads.load(.monotonic) >= 400);
+}
+
+test "T8: symlinked root_path, fallback middleware chain, and serveWildcard prefix mount" {
+    const testing = std.testing;
+    const Router = @import("Router.zig");
+    const io = testing.io;
+
+    var outer = testing.tmpDir(.{ .iterate = true });
+    defer outer.cleanup();
+
+    // Real release directory + symlinked root ("current" -> "release-v1")
+    // plus an internal symlink escaping outside release-v1 (must still be skipped).
+    try outer.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "nope" });
+    try outer.dir.createDir(io, "release-v1", .default_dir);
+    var rel_dir = try outer.dir.openDir(io, "release-v1", .{ .iterate = true });
+    defer rel_dir.close(io);
+    try rel_dir.writeFile(io, .{ .sub_path = "index.html", .data = "<h1>spa</h1>" });
+    try rel_dir.writeFile(io, .{ .sub_path = "app.js", .data = "console.log(1);" });
+    try rel_dir.createDir(io, "sub", .default_dir);
+    try rel_dir.writeFile(io, .{ .sub_path = "sub/page.html", .data = "<p>sub</p>" });
+    try rel_dir.symLink(io, "../secret.txt", "leak.txt", .{});
+    try outer.dir.symLink(io, "release-v1", "current", .{ .is_directory = true });
+
+    var outer_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const outer_path = outer_buf[0..try outer.dir.realPath(io, &outer_buf)];
+    const link_root = try std.fs.path.join(testing.allocator, &.{ outer_path, "current" });
+    defer testing.allocator.free(link_root);
+
+    const mime_table: mime.MimeTable = .{
+        .entries = &.{
+            .{ .ext = ".html", .content_type = "text/html; charset=utf-8" },
+            .{ .ext = ".js", .content_type = "text/javascript; charset=utf-8" },
+            .{ .ext = ".txt", .content_type = "text/plain; charset=utf-8" },
+        },
+    };
+
+    const idx = try AssetIndex.build(testing.allocator, io, link_root, .{
+        .mime_table = mime_table,
+    });
+    // Internal symlink escaping release-v1 is still skipped.
+    try testing.expect(idx.entries.get("/leak.txt") == null);
+    try testing.expect(idx.entries.get("/app.js") != null);
+
+    var store = AssetStore.init(io, idx);
+    defer store.deinit();
+
+    var router = Router.Router.init(testing.allocator, .{});
+    defer router.deinit();
+    try router.get("/healthz", handler_mod.handler(struct {
+        fn run(_: *http_io.Request, res: *http_io.Response) !void {
+            try res.text("healthy");
+        }
+    }.run));
+    try router.get("/blog/*", handler_mod.bind(&store, AssetStore.serveWildcard));
+    try router.useFallback(store.serveMiddleware());
+    try router.useFallback(store.spaFallbackMiddleware());
+
+    var compiled = try router.compile();
+    defer compiled.deinit();
+
+    const runRoute = struct {
+        fn call(c: *const Router.CompiledRouter, raw: []const u8, out: []u8) ![]const u8 {
+            var in_r = std.Io.Reader.fixed(raw);
+            var out_w = std.Io.Writer.fixed(out);
+            var server: std.http.Server = .init(&in_r, &out_w);
+            var http_req = try server.receiveHead();
+            var req = http_io.Request.init(&http_req, 1024);
+            var res = http_io.Response.init(&out_w, req.version, req.method, true);
+            try c.serveRequest(&req, &res, testing.allocator);
+            return out_w.buffered();
+        }
+    }.call;
+
+    var out: [1024]u8 = undefined;
+
+    // Business route wins.
+    const health = try runRoute(&compiled, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n", &out);
+    try testing.expect(std.mem.endsWith(u8, health, "healthy"));
+
+    // Static file served via fallback middleware.
+    const js = try runRoute(&compiled, "GET /app.js HTTP/1.1\r\nHost: x\r\n\r\n", &out);
+    try testing.expect(std.mem.startsWith(u8, js, "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(std.mem.endsWith(u8, js, "console.log(1);"));
+
+    // Existing static file with wrong method -> 405 + Allow.
+    const js_post = try runRoute(&compiled, "POST /app.js HTTP/1.1\r\nHost: x\r\n\r\n", &out);
+    try testing.expect(std.mem.startsWith(u8, js_post, "HTTP/1.1 405 Method Not Allowed\r\n"));
+    try testing.expect(std.mem.find(u8, js_post, "Allow: GET, HEAD\r\n") != null);
+
+    // Non-existent path with POST -> 404 (not 405!).
+    const api_post = try runRoute(&compiled, "POST /api/missing HTTP/1.1\r\nHost: x\r\n\r\n", &out);
+    try testing.expect(std.mem.startsWith(u8, api_post, "HTTP/1.1 404 Not Found\r\n"));
+
+    // Dotted SPA route with Accept: text/html -> index.html.
+    const spa = try runRoute(&compiled, "GET /posts/zig-0.17.1 HTTP/1.1\r\nHost: x\r\nAccept: text/html\r\n\r\n", &out);
+    try testing.expect(std.mem.startsWith(u8, spa, "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(std.mem.endsWith(u8, spa, "<h1>spa</h1>"));
+
+    // Missing resource without text/html Accept -> 404.
+    const missing_js = try runRoute(&compiled, "GET /missing.js HTTP/1.1\r\nHost: x\r\nAccept: */*\r\n\r\n", &out);
+    try testing.expect(std.mem.startsWith(u8, missing_js, "HTTP/1.1 404 Not Found\r\n"));
+
+    // Prefix-mounted wildcard static route.
+    const blog_page = try runRoute(&compiled, "GET /blog/sub/page.html HTTP/1.1\r\nHost: x\r\n\r\n", &out);
+    try testing.expect(std.mem.startsWith(u8, blog_page, "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(std.mem.endsWith(u8, blog_page, "<p>sub</p>"));
+
+    const blog_miss = try runRoute(&compiled, "GET /blog/missing.html HTTP/1.1\r\nHost: x\r\n\r\n", &out);
+    try testing.expect(std.mem.startsWith(u8, blog_miss, "HTTP/1.1 404 Not Found\r\n"));
+
+    const blog_post = try runRoute(&compiled, "POST /blog/sub/page.html HTTP/1.1\r\nHost: x\r\n\r\n", &out);
+    try testing.expect(std.mem.startsWith(u8, blog_post, "HTTP/1.1 405 Method Not Allowed\r\n"));
 }

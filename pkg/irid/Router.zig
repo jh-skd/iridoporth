@@ -124,6 +124,7 @@ pub const Router = struct {
     allocator: std.mem.Allocator,
     options: RouterOptions,
     global_middlewares: std.ArrayList(Middleware) = .empty,
+    fallback_middlewares: std.ArrayList(Middleware) = .empty,
     groups: std.ArrayList(GroupDef) = .empty,
     routes: std.ArrayList(RouteDef) = .empty,
 
@@ -146,11 +147,18 @@ pub const Router = struct {
             self.allocator.free(g.prefix);
         }
         self.groups.deinit(self.allocator);
+        self.fallback_middlewares.deinit(self.allocator);
         self.global_middlewares.deinit(self.allocator);
     }
 
     pub fn use(self: *Router, mw: Middleware) std.mem.Allocator.Error!void {
         try self.global_middlewares.append(self.allocator, mw);
+    }
+
+    /// Registers a top-level fallback middleware that runs ONLY on `.not_found`
+    /// results, after `global_middlewares` and before `options.not_found`.
+    pub fn useFallback(self: *Router, mw: Middleware) std.mem.Allocator.Error!void {
+        try self.fallback_middlewares.append(self.allocator, mw);
     }
 
     pub fn group(self: *Router, prefix: []const u8) RouterError!Group {
@@ -191,6 +199,12 @@ pub const Router = struct {
         const a = arena.allocator();
 
         const global_mws = try a.dupe(Middleware, self.global_middlewares.items);
+
+        var not_found_buf: std.ArrayList(Middleware) = .empty;
+        defer not_found_buf.deinit(self.allocator);
+        try not_found_buf.appendSlice(self.allocator, self.global_middlewares.items);
+        try not_found_buf.appendSlice(self.allocator, self.fallback_middlewares.items);
+        const not_found_mws = try a.dupe(Middleware, not_found_buf.items);
 
         var root_builder: NodeBuilder = .{};
         defer root_builder.deinit(self.allocator);
@@ -263,7 +277,8 @@ pub const Router = struct {
         return .{
             .arena = arena,
             .root = root_node,
-            .global_middlewares = global_mws,
+            .method_not_allowed_middlewares = global_mws,
+            .not_found_middlewares = not_found_mws,
             .not_found_handler = self.options.not_found,
             .method_not_allowed_handler = self.options.method_not_allowed,
         };
@@ -431,7 +446,8 @@ fn freezeNode(builder: *const NodeBuilder, arena_gpa: std.mem.Allocator) std.mem
 pub const CompiledRouter = struct {
     arena: std.heap.ArenaAllocator,
     root: *const Node,
-    global_middlewares: []const Middleware,
+    method_not_allowed_middlewares: []const Middleware,
+    not_found_middlewares: []const Middleware,
     not_found_handler: Handler,
     method_not_allowed_handler: Handler,
 
@@ -449,15 +465,14 @@ pub const CompiledRouter = struct {
     }
 
     /// Dispatches `req` through the matched route (or `404`/`405` fallback) and
-    /// middleware chain. Uncaught errors when no `recovery` middleware is mounted
-    /// are converted to a generic `500 Internal Server Error` (or `keep_alive = false`
-    /// if headers were already sent) without leaking error details.
+    /// middleware chain, propagating uncaught errors to the caller (e.g., `Server`
+    /// connection boundary or `testing.perform`).
     pub fn serveRequest(
         self: *const CompiledRouter,
         req: *Request,
         res: *Response,
         arena: std.mem.Allocator,
-    ) void {
+    ) anyerror!void {
         switch (self.match(req.method, req.path)) {
             .found => |f| {
                 req.params = f.params;
@@ -466,37 +481,28 @@ pub const CompiledRouter = struct {
                     .handler = f.handler,
                     .arena = arena,
                 };
-                next.call(req, res) catch {
-                    fallbackInternalError(res);
-                };
+                return next.call(req, res);
             },
             .method_not_allowed => |allowed| {
                 // `allow_buf` stays live for the synchronous duration of `next.call`.
                 var allow_buf: [128]u8 = undefined;
                 const allow_value = formatAllowHeader(allowed, &allow_buf);
                 res.status_code = .method_not_allowed;
-                _ = res.setHeader("Allow", allow_value) catch {
-                    fallbackInternalError(res);
-                    return;
-                };
+                _ = try res.setHeader("Allow", allow_value);
                 var next: Next = .{
-                    .middlewares = self.global_middlewares,
+                    .middlewares = self.method_not_allowed_middlewares,
                     .handler = self.method_not_allowed_handler,
                     .arena = arena,
                 };
-                next.call(req, res) catch {
-                    fallbackInternalError(res);
-                };
+                return next.call(req, res);
             },
             .not_found => {
                 var next: Next = .{
-                    .middlewares = self.global_middlewares,
+                    .middlewares = self.not_found_middlewares,
                     .handler = self.not_found_handler,
                     .arena = arena,
                 };
-                next.call(req, res) catch {
-                    fallbackInternalError(res);
-                };
+                return next.call(req, res);
             },
         }
     }
@@ -623,18 +629,6 @@ fn formatAllowHeader(allowed: MethodSet, buf: *[128]u8) []const u8 {
         len += name.len;
     }
     return buf[0..len];
-}
-
-fn fallbackInternalError(res: *Response) void {
-    if (res.headers_sent) {
-        res.keep_alive = false;
-        return;
-    }
-    res.resetDraft();
-    _ = res.status(.internal_server_error);
-    res.text("Internal Server Error\n") catch {
-        res.keep_alive = false;
-    };
 }
 
 /// Joins a route prefix and pattern into a normalized slash-prefixed string.
@@ -804,7 +798,8 @@ test "T6: empty default middleware chain, Trie priority, nested group order, and
     {
         var bare = try router.compile();
         defer bare.deinit();
-        try testing.expectEqual(@as(usize, 0), bare.global_middlewares.len);
+        try testing.expectEqual(@as(usize, 0), bare.method_not_allowed_middlewares.len);
+        try testing.expectEqual(@as(usize, 0), bare.not_found_middlewares.len);
         switch (bare.match(.GET, "/posts/new")) {
             .found => |f| try testing.expectEqual(@as(usize, 0), f.middlewares.len),
             else => return error.TestUnexpectedResult,
@@ -876,7 +871,7 @@ test "T6: empty default middleware chain, Trie priority, nested group order, and
     var req = try makeTestRequest("GET /api/v1/items/zig HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w, &in_r);
     var res = Response.init(&out_w, req.version, req.method, true);
 
-    compiled.serveRequest(&req, &res, gpa);
+    try compiled.serveRequest(&req, &res, gpa);
     try testing.expectEqualStrings("global,outer,inner,api-v1-item", rec.log.items);
     try testing.expectEqualStrings("zig", res.headers.get("X-Slug").?);
     try testing.expect(std.mem.endsWith(u8, out_w.buffered(), "\r\n\r\napi-v1-item"));
@@ -928,7 +923,7 @@ test "T6: HEAD auto-dispatch, explicit HEAD override, and deterministic 405 Allo
         var out_w = std.Io.Writer.fixed(&out_buf);
         var req = try makeTestRequest("HEAD /auto HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w, &in_r);
         var res = Response.init(&out_w, req.version, req.method, true);
-        compiled.serveRequest(&req, &res, gpa);
+        try compiled.serveRequest(&req, &res, gpa);
         const written = out_w.buffered();
         try testing.expect(std.mem.find(u8, written, "X-Source: get\r\n") != null);
         try testing.expect(std.mem.find(u8, written, "content-length: 5\r\n") != null);
@@ -941,7 +936,7 @@ test "T6: HEAD auto-dispatch, explicit HEAD override, and deterministic 405 Allo
         var out_w = std.Io.Writer.fixed(&out_buf);
         var req = try makeTestRequest("HEAD /explicit HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w, &in_r);
         var res = Response.init(&out_w, req.version, req.method, true);
-        compiled.serveRequest(&req, &res, gpa);
+        try compiled.serveRequest(&req, &res, gpa);
         try testing.expect(std.mem.find(u8, out_w.buffered(), "X-Source: explicit-head\r\n") != null);
     }
 
@@ -950,7 +945,7 @@ test "T6: HEAD auto-dispatch, explicit HEAD override, and deterministic 405 Allo
         var out_w = std.Io.Writer.fixed(&out_buf);
         var req = try makeTestRequest("PUT /auto HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w, &in_r);
         var res = Response.init(&out_w, req.version, req.method, true);
-        compiled.serveRequest(&req, &res, gpa);
+        try compiled.serveRequest(&req, &res, gpa);
         const written = out_w.buffered();
         try testing.expect(std.mem.startsWith(u8, written, "HTTP/1.1 405 Method Not Allowed\r\n"));
         try testing.expect(std.mem.find(u8, written, "Allow: GET, HEAD, POST, DELETE\r\n") != null);
@@ -1018,7 +1013,7 @@ test "T6: 404/405 run through global middleware and respect custom fallback hand
         var out_w = std.Io.Writer.fixed(&out_buf);
         var req = try makeTestRequest("GET /secret-path HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w, &in_r);
         var res = Response.init(&out_w, req.version, req.method, true);
-        compiled.serveRequest(&req, &res, gpa);
+        try compiled.serveRequest(&req, &res, gpa);
         const written = out_w.buffered();
         try testing.expect(std.mem.startsWith(u8, written, "HTTP/1.1 404 Not Found\r\n"));
         try testing.expect(std.mem.find(u8, written, "X-Global: yes\r\n") != null);
@@ -1031,7 +1026,7 @@ test "T6: 404/405 run through global middleware and respect custom fallback hand
         var out_w = std.Io.Writer.fixed(&out_buf);
         var req = try makeTestRequest("POST /only-get HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w, &in_r);
         var res = Response.init(&out_w, req.version, req.method, true);
-        compiled.serveRequest(&req, &res, gpa);
+        try compiled.serveRequest(&req, &res, gpa);
         const written = out_w.buffered();
         try testing.expect(ctx.saw_405_status);
         try testing.expectEqualStrings("GET, HEAD", observed_allow_buf[0..observed_allow_len]);
@@ -1050,7 +1045,7 @@ test "T6: 404/405 run through global middleware and respect custom fallback hand
         var out_w = std.Io.Writer.fixed(&out_buf);
         var req = try makeTestRequest("GET /do-not-echo-me HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w, &in_r);
         var res = Response.init(&out_w, req.version, req.method, true);
-        def_compiled.serveRequest(&req, &res, gpa);
+        try def_compiled.serveRequest(&req, &res, gpa);
         const written = out_w.buffered();
         try testing.expect(std.mem.startsWith(u8, written, "HTTP/1.1 404 Not Found\r\n"));
         try testing.expect(std.mem.endsWith(u8, written, "Not Found\n"));
@@ -1131,12 +1126,12 @@ test "T6: duplicate routes, malformed patterns, prefix joining, and Router.deini
     var http_req: std.http.Server.Request = undefined;
     var req = try makeTestRequest("GET /dynamic/ok HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w, &in_r);
     var res = Response.init(&out_w, req.version, req.method, true);
-    compiled.serveRequest(&req, &res, gpa);
+    try compiled.serveRequest(&req, &res, gpa);
 
     try testing.expectEqualStrings("ok", req.params.get("name").?);
     try testing.expect(std.mem.endsWith(u8, out_w.buffered(), "\r\n\r\nalive"));
 
-    // Uncaught error without recovery middleware yields generic 500 without leaking error name.
+    // Uncaught error propagates out of serveRequest to the caller boundary.
     var err_router = Router.init(gpa, .{});
     defer err_router.deinit();
     try err_router.get("/boom", handler_mod.handler(struct {
@@ -1150,10 +1145,122 @@ test "T6: duplicate routes, malformed patterns, prefix joining, and Router.deini
         var out_w2 = std.Io.Writer.fixed(&out_buf);
         var req2 = try makeTestRequest("GET /boom HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w2, &in_r);
         var res2 = Response.init(&out_w2, req2.version, req2.method, true);
-        err_compiled.serveRequest(&req2, &res2, gpa);
-        const written = out_w2.buffered();
-        try testing.expect(std.mem.startsWith(u8, written, "HTTP/1.1 500 Internal Server Error\r\n"));
-        try testing.expect(std.mem.endsWith(u8, written, "Internal Server Error\n"));
-        try testing.expect(std.mem.find(u8, written, "TopSecretDbError") == null);
+        try testing.expectError(error.TopSecretDbError, err_compiled.serveRequest(&req2, &res2, gpa));
+        try testing.expect(!res2.headers_sent);
+        try testing.expectEqual(@as(usize, 0), out_w2.buffered().len);
+    }
+}
+
+test "T6: useFallback runs only on not_found after global middleware and supports short-circuit" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    const Rec = struct {
+        buf: [128]u8 = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), s: []const u8) void {
+            if (self.len > 0) {
+                self.buf[self.len] = ',';
+                self.len += 1;
+            }
+            @memcpy(self.buf[self.len .. self.len + s.len], s);
+            self.len += s.len;
+        }
+        fn text(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+        fn reset(self: *@This()) void {
+            self.len = 0;
+        }
+    };
+    var rec: Rec = .{};
+
+    var router = Router.init(gpa, .{
+        .not_found = handler_mod.bind(&rec, struct {
+            fn run(r: *Rec, _: *Request, res: *Response) !void {
+                r.push("404");
+                _ = res.status(.not_found);
+                try res.text("leaf-404");
+            }
+        }.run),
+    });
+    defer router.deinit();
+
+    try router.use(handler_mod.bindMiddleware(&rec, struct {
+        fn run(r: *Rec, req: *Request, res: *Response, next: *Next) !void {
+            r.push("global");
+            return next.call(req, res);
+        }
+    }.run));
+    try router.useFallback(handler_mod.bindMiddleware(&rec, struct {
+        fn run(r: *Rec, req: *Request, res: *Response, next: *Next) !void {
+            r.push("fb1");
+            if (std.mem.eql(u8, req.path, "/intercepted")) {
+                return res.text("from-fb1");
+            }
+            return next.call(req, res);
+        }
+    }.run));
+    try router.useFallback(handler_mod.bindMiddleware(&rec, struct {
+        fn run(r: *Rec, req: *Request, res: *Response, next: *Next) !void {
+            r.push("fb2");
+            return next.call(req, res);
+        }
+    }.run));
+    try router.get("/hit", handler_mod.bind(&rec, struct {
+        fn run(r: *Rec, _: *Request, res: *Response) !void {
+            r.push("hit");
+            try res.text("ok");
+        }
+    }.run));
+
+    var compiled = try router.compile();
+    defer compiled.deinit();
+
+    var in_r: std.Io.Reader = undefined;
+    var out_buf: [512]u8 = undefined;
+    var server: std.http.Server = undefined;
+    var http_req: std.http.Server.Request = undefined;
+
+    // Matched route skips fallback chain.
+    {
+        rec.reset();
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var req = try makeTestRequest("GET /hit HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w, &in_r);
+        var res = Response.init(&out_w, req.version, req.method, true);
+        try compiled.serveRequest(&req, &res, gpa);
+        try testing.expectEqualStrings("global,hit", rec.text());
+    }
+
+    // 405 skips fallback chain.
+    {
+        rec.reset();
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var req = try makeTestRequest("POST /hit HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w, &in_r);
+        var res = Response.init(&out_w, req.version, req.method, true);
+        try compiled.serveRequest(&req, &res, gpa);
+        try testing.expectEqualStrings("global", rec.text());
+        try testing.expectEqual(std.http.Status.method_not_allowed, res.status_code);
+    }
+
+    // Miss runs [global, fb1, fb2, 404].
+    {
+        rec.reset();
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var req = try makeTestRequest("GET /miss HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w, &in_r);
+        var res = Response.init(&out_w, req.version, req.method, true);
+        try compiled.serveRequest(&req, &res, gpa);
+        try testing.expectEqualStrings("global,fb1,fb2,404", rec.text());
+    }
+
+    // Short-circuit in fb1 skips fb2 and 404.
+    {
+        rec.reset();
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var req = try makeTestRequest("GET /intercepted HTTP/1.1\r\nHost: x\r\n\r\n", &server, &http_req, &out_w, &in_r);
+        var res = Response.init(&out_w, req.version, req.method, true);
+        try compiled.serveRequest(&req, &res, gpa);
+        try testing.expectEqualStrings("global,fb1", rec.text());
+        try testing.expect(std.mem.endsWith(u8, out_w.buffered(), "from-fb1"));
     }
 }
