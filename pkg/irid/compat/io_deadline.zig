@@ -475,7 +475,7 @@ pub const DeadlineWriter = struct {
         defer if (!already_nonblock) {
             _ = posix.system.fcntl(fd, posix.F.SETFL, current_flags);
         };
-        return posix.system.sendmsg(fd, msg, flags);
+        return @bitCast(posix.system.sendmsg(fd, msg, flags));
     }
 
     fn mapSendErrno(e: posix.E) Error {
