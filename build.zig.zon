@@ -1,0 +1,13 @@
+.{
+    .name = .iridoporth,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x9c0a2c4a8721301c,
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "pkg",
+        "server",
+    },
+}
