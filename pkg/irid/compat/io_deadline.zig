@@ -40,10 +40,11 @@ const max_iovecs_len = 8;
 /// Process-local shutdown wakeup pipe for interrupting blocked `DeadlineReader` calls.
 /// Closing the write end wakes all concurrent readers polling `readFd()` with `POLLHUP`/`POLLIN`.
 pub const ShutdownSignal = struct {
+    pub const State = enum(u8) { running = 0, triggered = 1 };
+
     read_fd: posix.fd_t,
     write_fd: posix.fd_t,
-    triggered: std.atomic.Value(bool) = .init(false),
-    write_closed: std.atomic.Value(bool) = .init(false),
+    state: std.atomic.Value(State) = .init(.running),
 
     pub const InitError = error{
         ProcessFdQuotaExceeded,
@@ -89,16 +90,15 @@ pub const ShutdownSignal = struct {
     /// Marks shutdown as triggered and closes the write end once to wake all polling readers.
     /// Safe to call concurrently with other `trigger()` or `deinit()` calls.
     pub fn trigger(self: *ShutdownSignal) void {
-        self.triggered.store(true, .release);
         self.closeWrite();
     }
 
     pub fn isTriggered(self: *const ShutdownSignal) bool {
-        return self.triggered.load(.acquire);
+        return self.state.load(.seq_cst) == .triggered;
     }
 
     fn closeWrite(self: *ShutdownSignal) void {
-        if (!self.write_closed.swap(true, .acq_rel)) {
+        if (self.state.swap(.triggered, .seq_cst) == .running and self.write_fd != invalid_fd) {
             closeFd(self.write_fd);
             self.write_fd = invalid_fd;
         }
@@ -289,6 +289,7 @@ pub const DeadlineWriter = struct {
     io: Io,
     stream: net.Stream,
     deadline: Io.Timeout = .none,
+    lazy_timeout_ms: ?u64 = null,
     err: ?Error = null,
     interface: Io.Writer,
 
@@ -310,7 +311,15 @@ pub const DeadlineWriter = struct {
     }
 
     pub fn setDeadline(self: *DeadlineWriter, timeout: Io.Timeout) void {
+        self.lazy_timeout_ms = null;
         self.deadline = timeout;
+    }
+
+    /// Defers arming the write deadline until the first `drain()` call so handler
+    /// compute time before sending the response does not eat into `write_timeout_ms`.
+    pub fn armLazyTimeoutMs(self: *DeadlineWriter, timeout_ms: u64) void {
+        self.deadline = .none;
+        self.lazy_timeout_ms = timeout_ms;
     }
 
     fn addIovec(iovecs: *[max_iovecs_len]posix.iovec_const, iovlen: *@FieldType(posix.msghdr_const, "iovlen"), bytes: []const u8) void {
@@ -324,6 +333,18 @@ pub const DeadlineWriter = struct {
         const w: *DeadlineWriter = @alignCast(@fieldParentPtr("interface", io_w));
         const io = w.io;
         w.err = null;
+        if (w.deadline == .none) {
+            if (w.lazy_timeout_ms) |ms| {
+                const clamped: i64 = @intCast(@min(ms, @as(u64, std.math.maxInt(i64))));
+                w.deadline = .{
+                    .deadline = Io.Clock.Timestamp.fromNow(io, .{
+                        .raw = .fromMilliseconds(clamped),
+                        .clock = .awake,
+                    }),
+                };
+                w.lazy_timeout_ms = null;
+            }
+        }
 
         var iovecs: [max_iovecs_len]posix.iovec_const = undefined;
         var splat_buf: [splat_buffer_size]u8 = undefined;
@@ -678,4 +699,35 @@ test "T10.6 DeadlineReader and DeadlineWriter round-trip a small message" {
     var got: [msg.len]u8 = undefined;
     try dr.interface.readSliceAll(&got);
     try testing.expectEqualStrings(msg, &got);
+}
+
+test "T10.7 DeadlineWriter lazy timeout arms on first drain, not before" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var pair = try loopbackPair(io);
+    defer pair.server.deinit(io);
+    defer pair.client.close(io);
+    defer pair.peer.close(io);
+
+    var wbuf: [64]u8 = undefined;
+    var dw = DeadlineWriter.init(pair.client, io, &wbuf);
+    dw.armLazyTimeoutMs(60);
+
+    // Sleep longer than the lazy timeout before writing anything.
+    try io.sleep(.fromMilliseconds(100), .awake);
+
+    // First write arms the deadline now and succeeds immediately.
+    try dw.interface.writeAll("ok");
+    try dw.interface.flush();
+    try testing.expect(dw.lazy_timeout_ms == null);
+    try testing.expect(dw.deadline != .none);
+
+    var rbuf: [64]u8 = undefined;
+    var dr = DeadlineReader.init(pair.peer, io, &rbuf);
+    dr.setDeadline(deadlineFromNowMs(io, 2000));
+    var got: [2]u8 = undefined;
+    try dr.interface.readSliceAll(&got);
+    try testing.expectEqualStrings("ok", &got);
 }

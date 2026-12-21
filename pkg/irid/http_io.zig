@@ -4,6 +4,7 @@ const std = @import("std");
 const header = @import("header.zig");
 const path_mod = @import("path.zig");
 const http_write = @import("compat/http_write.zig");
+const io_deadline = @import("compat/io_deadline.zig");
 
 pub const BodyError = error{
     BodyTooLarge,
@@ -17,7 +18,16 @@ pub const StreamError = error{
     ContentLengthMismatch,
 };
 
+pub const ResponseError = error{
+    HeadersAlreadySent,
+};
+
 pub const Request = struct {
+    pub const BodyState = union(enum) {
+        head_valid,
+        reading: *std.Io.Reader,
+    };
+
     method: std.http.Method,
     version: std.http.Version,
     /// Invalidated once `bodyReader`/`readBodyAlloc` is called (`undefined` under `runtime_safety`).
@@ -30,9 +40,7 @@ pub const Request = struct {
     params: path_mod.Params = .{},
     http_req: *std.http.Server.Request,
     max_body_bytes: usize,
-    body_started: bool = false,
-    body_reader: ?*std.Io.Reader = null,
-    head_invalidated: bool = false,
+    body_state: BodyState = .head_valid,
 
     pub fn init(http_req: *std.http.Server.Request, max_body_bytes: usize) Request {
         const split = path_mod.splitTarget(http_req.head.target);
@@ -48,7 +56,7 @@ pub const Request = struct {
     }
 
     pub fn header(self: *const Request, name: []const u8) ?[]const u8 {
-        std.debug.assert(!self.head_invalidated);
+        std.debug.assert(self.body_state == .head_valid);
         var it = self.http_req.iterateHeaders();
         while (it.next()) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
@@ -57,7 +65,7 @@ pub const Request = struct {
     }
 
     pub fn param(self: *const Request, name: []const u8) ?[]const u8 {
-        std.debug.assert(!self.head_invalidated);
+        std.debug.assert(self.body_state == .head_valid);
         return self.params.get(name);
     }
 
@@ -74,7 +82,7 @@ pub const Request = struct {
     ///
     /// Invalidates `target`, `path`, `query`, `params`, and `header()` lookups.
     pub fn bodyReader(self: *Request, buf: []u8) BodyError!*std.Io.Reader {
-        if (self.body_started) return error.BodyAlreadyStarted;
+        if (self.body_state != .head_valid) return error.BodyAlreadyStarted;
 
         if (self.http_req.head.content_length) |len| {
             if (len > self.max_body_bytes) return error.BodyTooLarge;
@@ -92,17 +100,14 @@ pub const Request = struct {
             },
         }
 
-        self.body_started = true;
-        self.head_invalidated = true;
+        const r = self.http_req.readerExpectNone(buf);
+        self.body_state = .{ .reading = r };
         if (std.debug.runtime_safety) {
             self.target = undefined;
             self.path = undefined;
             self.query = undefined;
             self.params = undefined;
         }
-
-        const r = self.http_req.readerExpectNone(buf);
-        self.body_reader = r;
         return r;
     }
 
@@ -141,7 +146,11 @@ pub const Request = struct {
     /// Ensures any unconsumed body bytes up to `max_drain_bytes` are discarded
     /// and returns `true` only when the connection is safe to keep alive.
     pub fn finishKeepAlive(self: *Request, max_drain_bytes: usize) bool {
-        return http_write.drainBodyBounded(self.http_req, self.body_reader, max_drain_bytes);
+        const existing: ?*std.Io.Reader = switch (self.body_state) {
+            .head_valid => null,
+            .reading => |r| r,
+        };
+        return http_write.drainBodyBounded(self.http_req, existing, max_drain_bytes);
     }
 };
 
@@ -154,6 +163,10 @@ pub const Response = struct {
     headers_sent: bool = false,
     bytes_written: u64 = 0,
     keep_alive: bool = true,
+    /// Optional read-only shutdown view checked immediately before emitting
+    /// response headers so in-flight responses emit `connection: close` (or
+    /// drop HTTP/1.0 `connection: keep-alive`) when shutdown begins mid-handler.
+    shutdown_signal: ?*const io_deadline.ShutdownSignal = null,
 
     pub fn init(
         out: *std.Io.Writer,
@@ -174,8 +187,15 @@ pub const Response = struct {
         return self;
     }
 
-    pub fn setHeader(self: *Response, name: []const u8, value: []const u8) header.HeaderError!*Response {
+    pub fn setHeader(self: *Response, name: []const u8, value: []const u8) (header.HeaderError || ResponseError)!*Response {
+        if (self.headers_sent) return error.HeadersAlreadySent;
         try self.headers.set(name, value);
+        return self;
+    }
+
+    pub fn appendHeader(self: *Response, name: []const u8, value: []const u8) (header.HeaderError || ResponseError)!*Response {
+        if (self.headers_sent) return error.HeadersAlreadySent;
+        try self.headers.append(name, value);
         return self;
     }
 
@@ -210,11 +230,11 @@ pub const Response = struct {
 
     pub fn empty(self: *Response, code: std.http.Status) anyerror!void {
         self.status_code = code;
-        if (http_write.omitsContentLengthAndBody(code)) {
-            try self.sendHead(null, false);
-        } else {
-            try self.sendHead(0, false);
-        }
+        const framing: http_write.Framing = if (http_write.omitsContentLengthAndBody(code))
+            .none
+        else
+            .{ .content_length = 0 };
+        try self.sendHead(framing);
         try self.flushOut();
     }
 
@@ -225,16 +245,17 @@ pub const Response = struct {
         src: *std.Io.Reader,
     ) anyerror!void {
         if (content_type.len > 0) {
+            if (self.headers_sent) return error.HeadersAlreadySent;
             try self.headers.set("content-type", content_type);
         }
         if (http_write.omitsContentLengthAndBody(self.status_code)) {
-            try self.sendHead(null, false);
+            try self.sendHead(.none);
             try self.flushOut();
             return;
         }
 
         if (content_length) |expected_len| {
-            try self.sendHead(expected_len, false);
+            try self.sendHead(.{ .content_length = expected_len });
             if (self.is_head) {
                 try self.flushOut();
                 return;
@@ -269,7 +290,7 @@ pub const Response = struct {
             return;
         }
 
-        try self.sendHead(null, true);
+        try self.sendHead(.chunked);
         if (self.is_head) {
             // RFC 9110 §9.3.2: HEAD responses omit body and chunked terminator.
             try self.flushOut();
@@ -297,14 +318,14 @@ pub const Response = struct {
         try self.flushOut();
     }
 
-    fn sendBytes(self: *Response, body: []const u8) (header.HeaderError || std.Io.Writer.Error)!void {
+    fn sendBytes(self: *Response, body: []const u8) (header.HeaderError || ResponseError || std.Io.Writer.Error)!void {
         if (http_write.omitsContentLengthAndBody(self.status_code)) {
-            try self.sendHead(null, false);
+            try self.sendHead(.none);
             try self.flushOut();
             return;
         }
 
-        try self.sendHead(body.len, false);
+        try self.sendHead(.{ .content_length = body.len });
         if (!self.is_head and body.len > 0) {
             self.out.writeAll(body) catch |err| {
                 self.keep_alive = false;
@@ -317,17 +338,18 @@ pub const Response = struct {
 
     fn sendHead(
         self: *Response,
-        content_length: ?u64,
-        chunked: bool,
-    ) (header.HeaderError || std.Io.Writer.Error)!void {
-        std.debug.assert(!self.headers_sent);
+        framing: http_write.Framing,
+    ) (header.HeaderError || ResponseError || std.Io.Writer.Error)!void {
+        if (self.headers_sent) return error.HeadersAlreadySent;
+        if (self.shutdown_signal) |sig| {
+            if (sig.isTriggered()) self.keep_alive = false;
+        }
         http_write.writeHead(self.out, .{
             .version = self.version,
             .status = self.status_code,
             .keep_alive = self.keep_alive,
             .headers = self.headers.slice(),
-            .content_length = content_length,
-            .chunked = chunked,
+            .framing = framing,
         }) catch |err| switch (err) {
             error.InvalidHeaderName, error.InvalidHeaderValue, error.TooManyHeaders => return err,
             error.WriteFailed => {
@@ -495,8 +517,7 @@ test "T4: writeHead rejects injected headers in all modes and leaves headers_sen
         .status = .ok,
         .keep_alive = true,
         .headers = &bad_raw,
-        .content_length = 0,
-        .chunked = false,
+        .framing = .{ .content_length = 0 },
     }));
     try testing.expectEqual(@as(usize, 0), out_w.buffered().len);
 
@@ -532,7 +553,7 @@ test "T5: body size limits, bounded draining, head invalidation, and keep-alive 
         var buf: [64]u8 = undefined;
         try testing.expectError(error.BodyTooLarge, req.bodyReader(&buf));
         try testing.expectEqual(@as(usize, 0), out_w.buffered().len);
-        try testing.expect(!req.head_invalidated);
+        try testing.expect(req.body_state == .head_valid);
     }
 
     // 2. Chunked body exceeding max_body_bytes returns BodyTooLarge in readBodyAlloc.
@@ -546,7 +567,7 @@ test "T5: body size limits, bounded draining, head invalidation, and keep-alive 
 
         var req = Request.init(&http_req, 6);
         try testing.expectError(error.BodyTooLarge, req.readBodyAlloc(testing.allocator));
-        try testing.expect(req.head_invalidated);
+        try testing.expect(req.body_state == .reading);
     }
 
     // 3. Unconsumed body <= limit drains cleanly to .ready; next keep-alive request parses.
@@ -593,7 +614,7 @@ test "T5: body size limits, bounded draining, head invalidation, and keep-alive 
         var req = Request.init(&http_req, 16);
         var buf: [2]u8 = undefined;
         const r = try req.bodyReader(&buf);
-        try testing.expect(req.head_invalidated);
+        try testing.expect(req.body_state == .reading);
 
         var tmp: [2]u8 = undefined;
         try r.readSliceAll(&tmp);
@@ -709,5 +730,59 @@ test "T4: json and sendStream (fixed, chunked, mismatch)" {
         try testing.expect(res.keep_alive);
         try testing.expectEqual(@as(u64, 5), res.bytes_written);
         try testing.expect(std.mem.endsWith(u8, out_w.buffered(), "\r\n\r\n5\r\nhello\r\n0\r\n\r\n"));
+    }
+}
+
+test "Response appendHeader, HeadersAlreadySent guard, and shutdown_signal connection close" {
+    const testing = std.testing;
+
+    // appendHeader emits multiple values and post-send mutations return HeadersAlreadySent.
+    {
+        var out_buf: [512]u8 = undefined;
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var res = Response.init(&out_w, .@"HTTP/1.1", .GET, true);
+        _ = try res.appendHeader("Link", "<a>; rel=preload");
+        _ = try res.appendHeader("Link", "<b>; rel=preload");
+        try res.text("hi");
+
+        const written = out_w.buffered();
+        try testing.expect(std.mem.find(u8, written, "Link: <a>; rel=preload\r\n") != null);
+        try testing.expect(std.mem.find(u8, written, "Link: <b>; rel=preload\r\n") != null);
+
+        try testing.expectError(error.HeadersAlreadySent, res.setHeader("X-Late", "1"));
+        try testing.expectError(error.HeadersAlreadySent, res.appendHeader("X-Late", "2"));
+        try testing.expectError(error.HeadersAlreadySent, res.text("dup"));
+    }
+
+    // shutdown_signal triggered before sendHead forces connection: close.
+    {
+        var sig = try io_deadline.ShutdownSignal.init();
+        defer sig.deinit();
+        sig.trigger();
+
+        var out_buf: [256]u8 = undefined;
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var res = Response.init(&out_w, .@"HTTP/1.1", .GET, true);
+        res.shutdown_signal = &sig;
+        try res.text("bye");
+
+        try testing.expect(!res.keep_alive);
+        try testing.expect(std.mem.find(u8, out_w.buffered(), "connection: close\r\n") != null);
+    }
+
+    // HTTP/1.0 drops connection: keep-alive when shutdown_signal is triggered.
+    {
+        var sig = try io_deadline.ShutdownSignal.init();
+        defer sig.deinit();
+        sig.trigger();
+
+        var out_buf: [256]u8 = undefined;
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var res = Response.init(&out_w, .@"HTTP/1.0", .GET, true);
+        res.shutdown_signal = &sig;
+        try res.text("bye");
+
+        try testing.expect(!res.keep_alive);
+        try testing.expect(std.mem.find(u8, out_w.buffered(), "connection: keep-alive\r\n") == null);
     }
 }

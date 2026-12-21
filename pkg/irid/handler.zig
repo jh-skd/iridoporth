@@ -33,10 +33,18 @@ pub const Middleware = struct {
 };
 
 pub const Next = struct {
+    /// Internal pipeline state; do not mutate directly.
     middlewares: []const Middleware,
+    /// Internal pipeline state; do not mutate directly.
     handler: Handler,
+    /// Internal pipeline state; do not mutate directly.
     index: usize = 0,
+    /// Internal per-request arena storage; read via `allocator()`.
     arena: std.mem.Allocator,
+
+    pub fn allocator(self: *const Next) std.mem.Allocator {
+        return self.arena;
+    }
 
     pub fn call(self: *Next, req: *Request, res: *Response) anyerror!void {
         if (self.index < self.middlewares.len) {
@@ -102,6 +110,10 @@ pub fn handler(comptime func: anytype) Handler {
 ///
 /// `ptr` must be a single-item pointer (`*T` or `*const T`). Passing `*const T`
 /// to a function expecting `*T` is rejected at compile time.
+///
+/// LIFETIME: the pointed-to object must outlive any `CompiledRouter` and `Server`
+/// that invokes the returned `Handler`. Do not pass the address of a local
+/// variable from a builder function that returns `CompiledRouter`.
 pub fn bind(ptr: anytype, comptime func: anytype) Handler {
     const CallerPtr = @TypeOf(ptr);
     const fn_info = validateFn(@TypeOf(func), "bind");
@@ -188,6 +200,10 @@ pub fn middleware(comptime func: anytype) Middleware {
 
 /// Binds a stateful context pointer to a middleware function:
 /// `fn (Ptr, *Request, *Response, *Next) void | E!void`.
+///
+/// LIFETIME: the pointed-to object must outlive any `CompiledRouter` and `Server`
+/// that invokes the returned `Middleware`. Do not pass the address of a local
+/// variable from a builder function that returns `CompiledRouter`.
 pub fn bindMiddleware(ptr: anytype, comptime func: anytype) Middleware {
     const CallerPtr = @TypeOf(ptr);
     const fn_info = validateFn(@TypeOf(func), "bindMiddleware");

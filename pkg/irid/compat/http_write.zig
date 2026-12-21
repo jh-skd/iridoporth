@@ -55,13 +55,18 @@ pub fn omitsContentLengthAndBody(status: std.http.Status) bool {
     return forbidsBody(status);
 }
 
+pub const Framing = union(enum) {
+    none,
+    content_length: u64,
+    chunked,
+};
+
 pub const HeadOptions = struct {
     version: std.http.Version,
     status: std.http.Status,
     keep_alive: bool,
     headers: []const std.http.Header,
-    content_length: ?u64,
-    chunked: bool,
+    framing: Framing,
 };
 
 /// Serializes an HTTP/1.x status line, connection header, framing header, and
@@ -91,10 +96,10 @@ pub fn writeHead(out: *std.Io.Writer, opts: HeadOptions) (header.HeaderError || 
     }
 
     if (!omitsContentLengthAndBody(opts.status)) {
-        if (opts.chunked) {
-            try out.writeAll("transfer-encoding: chunked\r\n");
-        } else if (opts.content_length) |len| {
-            try out.print("content-length: {d}\r\n", .{len});
+        switch (opts.framing) {
+            .none => {},
+            .content_length => |len| try out.print("content-length: {d}\r\n", .{len}),
+            .chunked => try out.writeAll("transfer-encoding: chunked\r\n"),
         }
     }
 
