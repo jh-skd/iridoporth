@@ -4,7 +4,7 @@
 
 ### v0.1.0 — 网站基座、导航框架与 Home 落地页
 
-- 完成 Zig（0.17.1）HTTP 服务与 Vite + React + TypeScript 前端工程脚手架及本地验证门禁
+- 完成 Zig（0.17.1）HTTP 服务与 Vite + React + TypeScript 前端工程脚手架及本地验证门禁（待收尾：`pkg/irid/` HTTP 基座已实施 `0076911`..`108f4ff`，待补服务入口与前端脚手架）
 - 确定前端视觉风格，实现全局 Tabs 导航栏（Blog / Gallery 占位）与 Home 落地页
 - 提供端口暴露的容器化打包方案
 

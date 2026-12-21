@@ -15,16 +15,16 @@
 ## 能力分层
 
 ### 核心基座
-- **路由与派发（`Router`）**：段级 Trie（静态 > 参数 `{name}` > 尾通配 `*`）与分组；公开纯查询 `CompiledRouter.match`；自动处理 `HEAD` 与 `405`（预填 RFC 9110 `Allow` 头），`404`/`405` 统一经过全局中间件
-- **扁平中间件管线（`Handler` / `Middleware` / `Next`）**：启动期 `compile()` 展平每路由中间件链，请求期零分配栈式推进
-- **HTTP/1.x 封装（`Request` / `Response`）**：全构建模式（含 Release）响应头 RFC 9110 校验、大小写无关 `Expect: 100-continue`、合规 `204`/`304`/`HEAD` 语义与有界 keep-alive 排空
-- **可控运行时（`Server`）**：`Io.Semaphore`（`accept` 前背压）+ `Io.Group.concurrent` 有界并发、`Io.Batch` 绝对 deadline 读写超时、可瞬时唤醒空闲连接的宽限期优雅停机
+- **路由与派发**（`Router`）：段级 Trie（静态 > 参数 `{name}` > 尾通配 `*`）与分组；公开纯查询 `CompiledRouter.match`；自动处理 `HEAD` 与 `405`（预填 RFC 9110 `Allow` 头），`404`/`405` 统一经过全局中间件
+- **扁平中间件管线**（`Handler` / `Middleware` / `Next`）：启动期 `compile()` 展平每路由中间件链，请求期零分配栈式推进
+- **HTTP/1.x 封装**（`Request` / `Response`）：全构建模式（含 Release）响应头 RFC 9110 校验、大小写无关 `Expect: 100-continue`、合规 `204`/`304`/`HEAD` 语义与有界 keep-alive 排空
+- **可控运行时**（`Server`）：`Io.Semaphore`（`accept` 前背压）+ `Io.Group.concurrent` 有界并发、绝对 deadline 读写超时、可瞬时唤醒空闲连接的宽限期优雅停机
 
 ### 协议兜底与便捷拓展
-- **默认协议处理器（`defaults`）**：极简 `404` 与 `405` 处理器，经 `RouterOptions` 显式默认且可完全替换
-- **工具中间件（`middleware`）**：按需装配的 `recovery`（`500` 安全兜底）、`logger`（栈快照路径防悬空）与可配 `securityHeaders`
-- **静态资源与 SPA 托管（`static` / `mime`）**：只读预索引（`follow_symlinks = false` + `resolve_beneath = true`）、调用方显式填表的空默认 `MimeTable` 白名单、强 `ETag`/`304`、按前缀可配 `Cache-Control`、双阈值内存/流式分层、基于 `Accept: text/html` HTTP 语义的 SPA 回退，以及支持无 UAF 原子切换的 `AssetStore`
-- **进程内测试工具（`testing`）**：基于 `std.Io.Reader`/`Writer` 的无网络请求测试驱动
+- **默认协议处理器**（`defaults`）：极简 `404` 与 `405` 处理器，经 `RouterOptions` 显式默认且可完全替换
+- **工具中间件**（`middleware`）：按需装配的 `recovery`（`500` 安全兜底）、`logger`（栈快照路径防悬空）与可配 `securityHeaders`
+- **静态资源与 SPA 托管**（`static` / `mime`）：只读预索引（`follow_symlinks = false` + `resolve_beneath = true`）、调用方显式填表的空默认 `MimeTable` 白名单、强 `ETag`/`304`、按前缀可配 `Cache-Control`、双阈值内存/流式分层、基于 `Accept: text/html` HTTP 语义的 SPA 回退，以及支持无 UAF 原子切换的 `AssetStore`
+- **进程内测试工具**（`testing`）：基于 `std.Io.Reader`/`Writer` 的无网络请求测试驱动
 
 ## 显式不做
 
