@@ -360,7 +360,11 @@ pub const AssetStore = struct {
         return writeNotFound(res);
     }
 
-    fn tryServeSpaFallback(self: *AssetStore, req: *http_io.Request, res: *http_io.Response) anyerror!bool {
+    /// Attempts to serve the root `index_file` for `GET`/`HEAD` requests (and,
+    /// when `require_html_accept` is enabled, only when `Accept` contains the
+    /// exact media-range token `text/html`). Returns `false` without writing
+    /// anything when conditions are not met, symmetric with `tryServePath`.
+    pub fn tryServeSpaFallback(self: *AssetStore, req: *http_io.Request, res: *http_io.Response) anyerror!bool {
         if (req.method != .GET and req.method != .HEAD) return false;
 
         const idx = self.acquire();
@@ -1162,4 +1166,86 @@ test "T8: symlinked root_path, fallback middleware chain, and serveWildcard pref
 
     const blog_post = try runRoute(&compiled, "POST /blog/sub/page.html HTTP/1.1\r\nHost: x\r\n\r\n", &out);
     try testing.expect(std.mem.startsWith(u8, blog_post, "HTTP/1.1 405 Method Not Allowed\r\n"));
+}
+
+test "tryServeSpaFallback returns bool without writing on miss" {
+    const testing = std.testing;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root_path = root_buf[0..root_len];
+
+    const mime_table: mime.MimeTable = .{
+        .entries = &.{
+            .{ .ext = ".html", .content_type = "text/html; charset=utf-8" },
+        },
+    };
+
+    const callFallback = struct {
+        fn call(store: *AssetStore, raw: []const u8, out: []u8) !struct { served: bool, headers_sent: bool, bytes: []const u8 } {
+            var in_r = std.Io.Reader.fixed(raw);
+            var out_w = std.Io.Writer.fixed(out);
+            var server: std.http.Server = .init(&in_r, &out_w);
+            var http_req = try server.receiveHead();
+            var req = http_io.Request.init(&http_req, 1024);
+            var res = http_io.Response.init(&out_w, req.version, req.method, true);
+            const served = try store.tryServeSpaFallback(&req, &res);
+            return .{
+                .served = served,
+                .headers_sent = res.headers_sent,
+                .bytes = out_w.buffered(),
+            };
+        }
+    }.call;
+
+    // 1. Missing index.html returns false without writing anything.
+    {
+        const empty_idx = try AssetIndex.build(testing.allocator, io, root_path, .{
+            .mime_table = mime_table,
+        });
+        var empty_store = AssetStore.init(io, empty_idx);
+        defer empty_store.deinit();
+
+        var out: [512]u8 = undefined;
+        const r = try callFallback(&empty_store, "GET /blog/post HTTP/1.1\r\nHost: x\r\nAccept: text/html\r\n\r\n", &out);
+        try testing.expect(!r.served);
+        try testing.expect(!r.headers_sent);
+        try testing.expectEqual(@as(usize, 0), r.bytes.len);
+    }
+
+    // 2. With index.html present: GET/HEAD + text/html serves; non-HTML Accept and POST return false untouched.
+    try tmp.dir.writeFile(io, .{ .sub_path = "index.html", .data = "<h1>home</h1>" });
+    const idx = try AssetIndex.build(testing.allocator, io, root_path, .{
+        .mime_table = mime_table,
+    });
+    var store = AssetStore.init(io, idx);
+    defer store.deinit();
+
+    var out: [512]u8 = undefined;
+
+    const get_html = try callFallback(&store, "GET /blog/post HTTP/1.1\r\nHost: x\r\nAccept: text/html\r\n\r\n", &out);
+    try testing.expect(get_html.served);
+    try testing.expect(get_html.headers_sent);
+    try testing.expect(std.mem.startsWith(u8, get_html.bytes, "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(std.mem.endsWith(u8, get_html.bytes, "<h1>home</h1>"));
+
+    const head_html = try callFallback(&store, "HEAD /blog/post HTTP/1.1\r\nHost: x\r\nAccept: text/html\r\n\r\n", &out);
+    try testing.expect(head_html.served);
+    try testing.expect(head_html.headers_sent);
+    try testing.expect(std.mem.startsWith(u8, head_html.bytes, "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(std.mem.endsWith(u8, head_html.bytes, "\r\n\r\n"));
+
+    const get_json = try callFallback(&store, "GET /blog/post HTTP/1.1\r\nHost: x\r\nAccept: application/json\r\n\r\n", &out);
+    try testing.expect(!get_json.served);
+    try testing.expect(!get_json.headers_sent);
+    try testing.expectEqual(@as(usize, 0), get_json.bytes.len);
+
+    const post_html = try callFallback(&store, "POST /blog/post HTTP/1.1\r\nHost: x\r\nAccept: text/html\r\n\r\n", &out);
+    try testing.expect(!post_html.served);
+    try testing.expect(!post_html.headers_sent);
+    try testing.expectEqual(@as(usize, 0), post_html.bytes.len);
 }
