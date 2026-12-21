@@ -31,3 +31,4 @@ lefthook run pre-commit
 
 - [AGENTS.md](AGENTS.md)：仓库 AI 治理、文档结构与 Git 规范
 - [ROADMAP.md](ROADMAP.md)：项目里程碑与验收标准真相源
+- [docs/irid.md](docs/irid.md)：`irid` 轻量 HTTP 基座架构原则、能力契约与边界
