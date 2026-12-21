@@ -5,17 +5,23 @@
 ### 技术栈与架构边界
 
 - 后端基座：Zig `0.17.1` 零依赖模块 `pkg/irid/`（仅基于 `std`，核心与驱动解耦，上游兼容绕路集中隔离于 `pkg/irid/compat/`）
+- 业务服务：`server/` 通过 `@import("irid")` 装配路由、静态加固策略、环境配置、运行期日志与信号停机
 
 ### 工具链要求
 
 - Zig `0.17.1`
 - Bun
 - `lefthook`
+- Docker（仅容器构建验证）
 
 ### 顶层目录职责
 
-- `build.zig`：注册 `irid` 模块与单元测试入口
-- `pkg/irid/`：零依赖 HTTP/1.1 基座（`header`/`path`/`http_io`/`handler`/`Router`/`Server` 核心、`defaults` 404/405 兜底、`mime`/`middleware`/`static`/`testing` 拓展、`compat/` 上游临时绕路）
+- `build.zig` / `build.zig.zon`：唯一构建与验证入口（`zig build` / `run` / `test` / `check`），零三方 Zig 依赖
+- `pkg/irid/`：零依赖 HTTP/1.x 基座（核心、兜底、中间件、静态托管、测试驱动与 `compat/` 上游绕路）
+- `server/`：`iridoporth` 业务服务入口（`main`、`config`、`logging`、`app`、`signal`、`handlers/`）
+- `scripts/dev.sh`：本地后端直启脚本（前端工作区补齐后扩展为双进程）
+- `Dockerfile` / `.dockerignore`：后端静态 `linux-musl` `scratch` 打包（前端补齐后扩展为多阶段）
+- `.env.example`：服务端环境变量配置模板
 - `docs/`：常驻架构与专题文档
 
 ## 开发验证
@@ -26,14 +32,18 @@
 lefthook install
 ```
 
-验证门禁：
+验证门禁（`zig build check` 含格式校验、Debug/ReleaseFast 单测与构建）：
 
 ```sh
-zig fmt --check build.zig pkg/irid
-zig build test
-zig build test -Doptimize=ReleaseFast
+zig build check
 lefthook validate
 lefthook run pre-commit
+```
+
+本地启动后端（当前无 `web/dist` 时自动关闭静态托管）：
+
+```sh
+./scripts/dev.sh
 ```
 
 ## 文档索引

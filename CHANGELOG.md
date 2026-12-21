@@ -2,6 +2,24 @@
 
 按 commit hash 倒序记录对外用法、配置、行为变更与重要限制（首个 tag 前无发布段）。
 
+## `7bc01b0`
+
+- 修复 `pkg/irid/compat/io_deadline.zig` 在 `linux-musl` 无 libc 目标下 `sendmsg` 返回值类型不兼容问题（支持静态 `aarch64-linux-musl` / `x86_64-linux-musl` 交叉编译）
+
+## `bcaf7cb`
+
+- 新增 `.env.example`、`scripts/dev.sh`（本地直启，无 `./web/dist` 时默认关闭静态托管）、`.dockerignore` 与后端两阶段 `Dockerfile`（`alpine:3.21` 按 `BUILDARCH` 拉取 Zig `0.17.1` 并以 `ReleaseSafe` 编译至 `FROM scratch`，非 root UID `65532`，暴露 `8080` 并预留 `/srv/www` 与 `/data`）
+
+## `6420efe`
+
+- 新增 `build.zig.zon`（零依赖）并扩展 `build.zig`：构建 `iridoporth` 可执行文件，新增 `run` 与 `check`（`zig fmt --check` + Debug/ReleaseFast 单测 + 安装构建）门禁
+- 新增 `server/` 业务服务：基于 `Init.Minimal` 与受限 `std.Io.Threaded`（512 KiB 栈、有界并发），支持 4 个环境变量（`IRIDOPORTH_ADDR`、`IRIDOPORTH_STATIC_DIR`、`IRIDOPORTH_MAX_CONNS`、`IRIDOPORTH_LOG_LEVEL`，仅环境变量 > 默认值，空 `IRIDOPORTH_STATIC_DIR` 关闭静态托管，非空缺失目录启动即失败）
+- 新增 `GET`/`HEAD /healthz`（`200` JSON `no-store`，2xx/3xx 日志降级为 `debug`）、`AssetStore` 静态 MIME 白名单（排除 `.map`）、分级缓存（`/assets/` `immutable`、其余 `no-cache`）、CSP 安全头、`/api` 与非法路径 SPA fallback 屏蔽、运行期分级 stderr 日志及 `SIGINT`/`SIGTERM` 优雅停机
+
+## `d62502b`
+
+- `irid.AssetStore` 公开 `tryServeSpaFallback`（与 `tryServePath` 对称），供调用方在回退前自定义路径拦截
+
 ## `c697bdf`
 
 - `Server` 新增 `ConfigError.InvalidConfig` 校验与 `read_body_timeout_ms`（默认 `15_000`）；写超时改为首写懒激活以避开慢 handler 计算耗时
