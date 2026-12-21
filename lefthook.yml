@@ -1,0 +1,23 @@
+commit-msg:
+  commands:
+    conventional-commit:
+      run: |
+        msg_file="{1}"
+        head_line=$(head -n1 "$msg_file")
+        printf '%s\n' "$head_line" | grep -Eq '^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-zA-Z0-9._/-]+\))?!?: .+|^(Merge |Revert )' || {
+          echo "Commit subject must follow Conventional Commits: <type>(<scope>): <description>" >&2
+          exit 1
+        }
+
+pre-commit:
+  parallel: true
+  commands:
+    private-paths:
+      run: |
+        # Scan newly added staged lines; exclude governance/hook definitions
+        hits=$(git diff --cached -U0 -- . ':!AGENTS.md' ':!lefthook.yml' | grep -E '^\+[^+]' | grep -En 'file:///|/Users/|/home/|~/' || true)
+        if [ -n "$hits" ]; then
+          echo "Blocked private/absolute path in staged diff:" >&2
+          echo "$hits" >&2
+          exit 1
+        fi
