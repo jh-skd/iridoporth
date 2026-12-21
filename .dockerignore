@@ -1,0 +1,12 @@
+.git
+.zig-cache
+zig-out
+.env
+data
+docs
+*.md
+.DS_Store
+node_modules
+web/dist
+scripts
+lefthook.yml
