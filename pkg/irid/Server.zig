@@ -12,6 +12,10 @@ const log = std.log.scoped(.irid);
 
 const accept_poll_ms: i32 = 200;
 
+pub const ConfigError = error{
+    InvalidConfig,
+};
+
 pub const ServerConfig = struct {
     max_connections: usize = 256,
     max_header_bytes: usize = 8 * 1024,
@@ -20,6 +24,7 @@ pub const ServerConfig = struct {
     io_buffer_bytes: usize = 8 * 1024,
     arena_retain_limit: usize = 64 * 1024,
     read_header_timeout_ms: u64 = 5_000,
+    read_body_timeout_ms: u64 = 15_000,
     idle_timeout_ms: u64 = 30_000,
     write_timeout_ms: u64 = 15_000,
     shutdown_grace_ms: u64 = 10_000,
@@ -33,7 +38,8 @@ pub const Server = struct {
     config: ServerConfig,
     sem: Io.Semaphore,
     shutdown_signal: io_deadline.ShutdownSignal,
-    shutting_down: std.atomic.Value(bool) = .init(false),
+    active_connections: std.atomic.Value(usize) = .init(0),
+    drained_event: Io.Event = .unset,
     listener_mutex: Io.Mutex = .init,
     active_listener: ?net.Socket.Handle = null,
 
@@ -42,7 +48,14 @@ pub const Server = struct {
         io: Io,
         router: *const Router.CompiledRouter,
         config: ServerConfig,
-    ) !Server {
+    ) (ConfigError || io_deadline.ShutdownSignal.InitError)!Server {
+        if (config.max_connections == 0 or
+            config.max_header_bytes == 0 or
+            config.io_buffer_bytes == 0 or
+            config.saturation_warn_interval_ms == 0)
+        {
+            return error.InvalidConfig;
+        }
         const signal = try io_deadline.ShutdownSignal.init();
         return .{
             .allocator = allocator,
@@ -62,7 +75,6 @@ pub const Server = struct {
     /// wakes all idle keep-alive readers and the accept loop immediately, and
     /// best-effort calls `netShutdown` on the active listener handle.
     pub fn shutdown(self: *Server) void {
-        self.shutting_down.store(true, .release);
         self.shutdown_signal.trigger();
 
         self.listener_mutex.lockUncancelable(self.io);
@@ -88,7 +100,7 @@ pub const Server = struct {
         var group: Io.Group = .init;
         var serve_err: ?anyerror = null;
 
-        while (!self.shutting_down.load(.acquire)) {
+        while (!self.shutdown_signal.isTriggered()) {
             self.sem.waitTimeout(self.io, .{
                 .duration = .{
                     .raw = .fromMilliseconds(msToI64(self.config.saturation_warn_interval_ms)),
@@ -96,14 +108,14 @@ pub const Server = struct {
                 },
             }) catch |err| switch (err) {
                 error.Timeout => {
-                    if (self.shutting_down.load(.acquire)) break;
+                    if (self.shutdown_signal.isTriggered()) break;
                     log.warn("max_connections reached; backpressuring accept", .{});
                     continue;
                 },
                 error.Canceled => break,
             };
 
-            if (self.shutting_down.load(.acquire)) {
+            if (self.shutdown_signal.isTriggered()) {
                 self.sem.post(self.io);
                 break;
             }
@@ -116,14 +128,14 @@ pub const Server = struct {
                 },
             }
 
-            if (self.shutting_down.load(.acquire)) {
+            if (self.shutdown_signal.isTriggered()) {
                 self.sem.post(self.io);
                 break;
             }
 
             const stream = listener.accept(self.io) catch |err| {
                 self.sem.post(self.io);
-                if (self.shutting_down.load(.acquire)) break;
+                if (self.shutdown_signal.isTriggered()) break;
                 switch (err) {
                     error.Canceled, error.SocketNotListening => break,
                     error.ConnectionAborted, error.WouldBlock => continue,
@@ -142,7 +154,9 @@ pub const Server = struct {
     }
 
     fn spawnConnection(self: *Server, group: *Io.Group, stream: net.Stream) void {
+        _ = self.active_connections.fetchAdd(1, .seq_cst);
         group.concurrent(self.io, handleConnection, .{ self, stream }) catch |err| {
+            _ = self.active_connections.fetchSub(1, .seq_cst);
             self.sem.post(self.io);
             stream.close(self.io);
             log.warn("failed to spawn connection task: {s}", .{@errorName(err)});
@@ -169,7 +183,7 @@ pub const Server = struct {
         };
 
         while (true) {
-            if (self.shutting_down.load(.acquire)) return .shutdown;
+            if (self.shutdown_signal.isTriggered()) return .shutdown;
             self.io.checkCancel() catch return .canceled;
 
             pfds[0].revents = 0;
@@ -187,41 +201,34 @@ pub const Server = struct {
         }
     }
 
-    /// Waits for `group` on a dedicated waiter future so grace-period timeout
-    /// cancels the group strictly on the waiter thread without cross-thread
-    /// races on `Io.Group`.
+    /// Waits up to `shutdown_grace_ms` for active connections to reach zero
+    /// using `drained_event` (requiring zero extra `io.concurrent` slots even
+    /// when `concurrent_limit == max_connections`), then awaits or cancels the
+    /// group solely on the `serve()` thread.
     fn awaitGroupWithGrace(self: *Server, group: *Io.Group) void {
-        const GroupWaiter = struct {
-            group: *Io.Group,
-            io: Io,
-            done: Io.Event = .unset,
-
-            fn run(ctx: *@This()) void {
-                ctx.group.await(ctx.io) catch {};
-                ctx.done.set(ctx.io);
-            }
-        };
-
-        var waiter: GroupWaiter = .{ .group = group, .io = self.io };
-        var waiter_fut = self.io.concurrent(GroupWaiter.run, .{&waiter}) catch {
+        self.shutdown_signal.trigger();
+        if (self.active_connections.load(.seq_cst) > 0) {
+            self.drained_event.waitTimeout(self.io, .{
+                .duration = .{
+                    .raw = .fromMilliseconds(msToI64(self.config.shutdown_grace_ms)),
+                    .clock = .awake,
+                },
+            }) catch {
+                group.cancel(self.io);
+                return;
+            };
+        }
+        group.await(self.io) catch {
             group.cancel(self.io);
-            return;
         };
-
-        waiter.done.waitTimeout(self.io, .{
-            .duration = .{
-                .raw = .fromMilliseconds(msToI64(self.config.shutdown_grace_ms)),
-                .clock = .awake,
-            },
-        }) catch {
-            _ = waiter_fut.cancel(self.io);
-            return;
-        };
-
-        _ = waiter_fut.await(self.io);
     }
 
     fn handleConnection(self: *Server, stream: net.Stream) Io.Cancelable!void {
+        defer {
+            if (self.active_connections.fetchSub(1, .seq_cst) == 1 and self.shutdown_signal.isTriggered()) {
+                self.drained_event.set(self.io);
+            }
+        }
         defer self.sem.post(self.io);
         defer stream.close(self.io);
 
@@ -242,13 +249,12 @@ pub const Server = struct {
         defer arena.deinit();
 
         var dr = io_deadline.DeadlineReader.init(stream, self.io, in_buf);
-        // Zero-length buffer on DeadlineWriter because `out_buf` backs `ShutdownCloseWriter`.
-        var dw = io_deadline.DeadlineWriter.init(stream, self.io, &.{});
+        var dw = io_deadline.DeadlineWriter.init(stream, self.io, out_buf);
         var http_server = std.http.Server.init(&dr.interface, &dw.interface);
         http_server.reader.max_head_len = self.config.max_header_bytes;
 
         var first_request = true;
-        while (!self.shutting_down.load(.acquire)) {
+        while (!self.shutdown_signal.isTriggered()) {
             const header_timeout_ms = if (first_request)
                 self.config.read_header_timeout_ms
             else
@@ -317,13 +323,13 @@ pub const Server = struct {
             // Clear shutdown pipe while executing an accepted request so in-flight
             // body reads can finish gracefully instead of aborting mid-request.
             dr.setShutdownFd(null);
-            dr.setDeadline(deadlineFromNowMs(self.io, self.config.read_header_timeout_ms));
-            dw.setDeadline(deadlineFromNowMs(self.io, self.config.write_timeout_ms));
+            dr.setDeadline(deadlineFromNowMs(self.io, self.config.read_body_timeout_ms));
+            dw.armLazyTimeoutMs(self.config.write_timeout_ms);
 
             var req = http_io.Request.init(&http_req, self.config.max_body_bytes);
-            const allow_keep_alive = http_req.head.keep_alive and !self.shutting_down.load(.acquire);
-            var sw = ShutdownCloseWriter.init(&dw.interface, &self.shutting_down, out_buf);
-            var res = http_io.Response.init(&sw.interface, http_req.head.version, http_req.head.method, allow_keep_alive);
+            const allow_keep_alive = http_req.head.keep_alive and !self.shutdown_signal.isTriggered();
+            var res = http_io.Response.init(&dw.interface, http_req.head.version, http_req.head.method, allow_keep_alive);
+            res.shutdown_signal = &self.shutdown_signal;
 
             if (req.expectStatus() == .invalid) {
                 res.keep_alive = false;
@@ -333,22 +339,32 @@ pub const Server = struct {
                 break;
             }
 
-            self.router.serveRequest(&req, &res, arena.allocator());
+            self.router.serveRequest(&req, &res, arena.allocator()) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.BrokenPipe, error.ConnectionResetByPeer, error.WriteFailed => break,
+                else => {
+                    if (!res.headers_sent) {
+                        res.resetDraft();
+                        res.keep_alive = false;
+                        _ = res.status(.internal_server_error);
+                        res.text("Internal Server Error\n") catch {};
+                    }
+                    break;
+                },
+            };
+
             if (!res.headers_sent) {
                 res.empty(res.status_code) catch {
                     res.keep_alive = false;
                 };
             }
-            sw.interface.flush() catch {
-                res.keep_alive = false;
-            };
             dw.interface.flush() catch {
                 res.keep_alive = false;
             };
 
             const drained = req.finishKeepAlive(self.config.max_drain_bytes);
             const can_keep_alive = res.keep_alive and
-                !self.shutting_down.load(.acquire) and
+                !self.shutdown_signal.isTriggered() and
                 drained and
                 http_server.reader.state == .ready;
 
@@ -357,119 +373,6 @@ pub const Server = struct {
         }
     }
 };
-
-/// Buffers the start of a single HTTP response and injects `connection: close`
-/// (or strips `connection: keep-alive` on HTTP/1.0) if `shutting_down` flips
-/// true while an in-flight handler is running before response headers flush.
-const ShutdownCloseWriter = struct {
-    inner: *Io.Writer,
-    shutting_down: *const std.atomic.Value(bool),
-    state: enum { check_head, passthrough } = .check_head,
-    interface: Io.Writer,
-
-    fn init(
-        inner: *Io.Writer,
-        shutting_down: *const std.atomic.Value(bool),
-        buffer: []u8,
-    ) ShutdownCloseWriter {
-        return .{
-            .inner = inner,
-            .shutting_down = shutting_down,
-            .interface = .{
-                .vtable = &.{
-                    .drain = drain,
-                },
-                .buffer = buffer,
-            },
-        };
-    }
-
-    fn drain(io_w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
-        const self: *ShutdownCloseWriter = @alignCast(@fieldParentPtr("interface", io_w));
-        const buffered = io_w.buffered();
-
-        if (buffered.len > 0) {
-            if (self.state == .check_head) {
-                try self.writeHeadChecked(buffered);
-                self.state = .passthrough;
-            } else {
-                try self.inner.writeAll(buffered);
-            }
-            return io_w.consume(buffered.len);
-        }
-
-        if (self.state == .check_head) {
-            for (data[0 .. data.len - 1]) |chunk| {
-                if (chunk.len == 0) continue;
-                try self.writeHeadChecked(chunk);
-                self.state = .passthrough;
-                return chunk.len;
-            }
-            self.state = .passthrough;
-        }
-
-        for (data[0 .. data.len - 1]) |chunk| {
-            if (chunk.len == 0) continue;
-            try self.inner.writeAll(chunk);
-            return chunk.len;
-        }
-        const pattern = data[data.len - 1];
-        if (splat == 0 or pattern.len == 0) return 0;
-        try self.inner.writeAll(pattern);
-        return pattern.len;
-    }
-
-    fn writeHeadChecked(self: *ShutdownCloseWriter, bytes: []const u8) Io.Writer.Error!void {
-        if (!self.shutting_down.load(.acquire)) {
-            return self.inner.writeAll(bytes);
-        }
-
-        if (std.mem.startsWith(u8, bytes, "HTTP/1.1 ")) {
-            const line_end = std.mem.find(u8, bytes, "\r\n") orelse {
-                return self.inner.writeAll(bytes);
-            };
-            const head_end = std.mem.find(u8, bytes, "\r\n\r\n") orelse bytes.len;
-            const header_region = bytes[line_end..head_end];
-            if (!hasConnectionClose(header_region)) {
-                try self.inner.writeAll(bytes[0 .. line_end + 2]);
-                try self.inner.writeAll("connection: close\r\n");
-                try self.inner.writeAll(bytes[line_end + 2 ..]);
-                return;
-            }
-            return self.inner.writeAll(bytes);
-        }
-
-        if (std.mem.startsWith(u8, bytes, "HTTP/1.0 ")) {
-            const line_end = std.mem.find(u8, bytes, "\r\n") orelse {
-                return self.inner.writeAll(bytes);
-            };
-            const after_status = bytes[line_end + 2 ..];
-            const ka_hdr = "connection: keep-alive\r\n";
-            if (after_status.len >= ka_hdr.len and
-                std.ascii.eqlIgnoreCase(after_status[0..ka_hdr.len], ka_hdr))
-            {
-                try self.inner.writeAll(bytes[0 .. line_end + 2]);
-                try self.inner.writeAll(after_status[ka_hdr.len..]);
-                return;
-            }
-            return self.inner.writeAll(bytes);
-        }
-
-        return self.inner.writeAll(bytes);
-    }
-};
-
-fn hasConnectionClose(header_region: []const u8) bool {
-    var it = std.mem.splitSequence(u8, header_region, "\r\n");
-    while (it.next()) |line| {
-        if (line.len == 0) continue;
-        if (std.ascii.startsWithIgnoreCase(line, "connection:")) {
-            const val = std.mem.trim(u8, line["connection:".len..], " \t");
-            if (std.ascii.eqlIgnoreCase(val, "close")) return true;
-        }
-    }
-    return false;
-}
 
 fn sendRawError(
     dw: *io_deadline.DeadlineWriter,
@@ -959,4 +862,201 @@ test "T11.6 spawnConnection releases semaphore permit when group.concurrent fail
 
     // Permit must have been released back to 1 and peer closed cleanly.
     try testing.expectEqual(@as(usize, 1), srv.sem.permits);
+    try testing.expectEqual(@as(usize, 0), srv.active_connections.load(.seq_cst));
+}
+
+test "T11.7 concurrent_limit == max_connections full-load graceful shutdown honors grace period" {
+    var server_threaded: Io.Threaded = .init(testing.allocator, .{
+        .concurrent_limit = .limited(2),
+    });
+    defer server_threaded.deinit();
+    const server_io = server_threaded.io();
+
+    var client_threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer client_threaded.deinit();
+    const client_io = client_threaded.io();
+
+    const Gate = struct {
+        io: Io,
+        entered: std.atomic.Value(usize) = .init(0),
+        both_entered: Io.Event = .unset,
+        release: Io.Event = .unset,
+
+        fn handle(self: *@This(), _: *http_io.Request, res: *http_io.Response) !void {
+            if (self.entered.fetchAdd(1, .seq_cst) == 1) {
+                self.both_entered.set(self.io);
+            }
+            try self.release.wait(self.io);
+            try res.text("finished");
+        }
+    };
+    var gate: Gate = .{ .io = server_io };
+
+    var router = Router.Router.init(testing.allocator, .{});
+    defer router.deinit();
+    try router.get("/slow", handler_mod.bind(&gate, Gate.handle));
+    var compiled = try router.compile();
+    defer compiled.deinit();
+
+    var listener = try listenLoopback(server_io);
+    defer listener.deinit(server_io);
+
+    var srv = try Server.init(testing.allocator, server_io, &compiled, .{
+        .max_connections = 2,
+        .shutdown_grace_ms = 2_000,
+    });
+    defer srv.deinit();
+
+    var srv_ctx: ServerThreadCtx = .{ .server = &srv, .listener = &listener };
+    const srv_thread = try std.Thread.spawn(.{}, ServerThreadCtx.run, .{&srv_ctx});
+
+    const ClientCtx = struct {
+        addr: net.IpAddress,
+        io: Io,
+        ok: bool = false,
+        saw_close: bool = false,
+
+        fn run(ctx: *@This()) void {
+            const c = ctx.addr.connect(ctx.io, .{ .mode = .stream, .protocol = .tcp }) catch return;
+            defer c.close(ctx.io);
+            sendAll(c, ctx.io, "GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n", 2_000) catch return;
+            var buf: [512]u8 = undefined;
+            const resp = readHttpResponse(c, ctx.io, &buf, 2_000) catch return;
+            ctx.ok = std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n") and
+                std.mem.endsWith(u8, resp, "\r\n\r\nfinished");
+            ctx.saw_close = std.mem.find(u8, resp, "connection: close\r\n") != null;
+        }
+    };
+    var c1: ClientCtx = .{ .addr = listener.socket.address, .io = client_io };
+    var c2: ClientCtx = .{ .addr = listener.socket.address, .io = client_io };
+    const t1 = try std.Thread.spawn(.{}, ClientCtx.run, .{&c1});
+    const t2 = try std.Thread.spawn(.{}, ClientCtx.run, .{&c2});
+
+    // Wait until both concurrency slots (2/2) are actively held.
+    try gate.both_entered.wait(server_io);
+    srv.shutdown();
+    try client_io.sleep(.fromMilliseconds(40), .awake);
+    gate.release.set(server_io);
+
+    t1.join();
+    t2.join();
+    srv_thread.join();
+
+    try testing.expect(srv_ctx.err == null);
+    try testing.expect(c1.ok and c1.saw_close);
+    try testing.expect(c2.ok and c2.saw_close);
+}
+
+test "T11.8 Server.init rejects zero critical configuration fields" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var router = Router.Router.init(testing.allocator, .{});
+    defer router.deinit();
+    var compiled = try router.compile();
+    defer compiled.deinit();
+
+    try testing.expectError(error.InvalidConfig, Server.init(testing.allocator, io, &compiled, .{ .max_connections = 0 }));
+    try testing.expectError(error.InvalidConfig, Server.init(testing.allocator, io, &compiled, .{ .max_header_bytes = 0 }));
+    try testing.expectError(error.InvalidConfig, Server.init(testing.allocator, io, &compiled, .{ .io_buffer_bytes = 0 }));
+    try testing.expectError(error.InvalidConfig, Server.init(testing.allocator, io, &compiled, .{ .saturation_warn_interval_ms = 0 }));
+}
+
+test "T11.9 lazy write timeout does not expire during slow handler compute" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const SlowCtx = struct {
+        io: Io,
+        fn handle(self: *@This(), _: *http_io.Request, res: *http_io.Response) !void {
+            try self.io.sleep(.fromMilliseconds(80), .awake);
+            try res.text("computed");
+        }
+    };
+    var sctx: SlowCtx = .{ .io = io };
+
+    var router = Router.Router.init(testing.allocator, .{});
+    defer router.deinit();
+    try router.get("/compute", handler_mod.bind(&sctx, SlowCtx.handle));
+    var compiled = try router.compile();
+    defer compiled.deinit();
+
+    var listener = try listenLoopback(io);
+    defer listener.deinit(io);
+
+    var srv = try Server.init(testing.allocator, io, &compiled, .{
+        .read_header_timeout_ms = 500,
+        .read_body_timeout_ms = 1_000,
+        .write_timeout_ms = 40,
+    });
+    defer srv.deinit();
+
+    var srv_ctx: ServerThreadCtx = .{ .server = &srv, .listener = &listener };
+    const srv_thread = try std.Thread.spawn(.{}, ServerThreadCtx.run, .{&srv_ctx});
+    defer {
+        srv.shutdown();
+        srv_thread.join();
+    }
+
+    const c = try listener.socket.address.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer c.close(io);
+    try sendAll(c, io, "GET /compute HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 2_000);
+    var resp_buf: [512]u8 = undefined;
+    const resp = try readHttpResponse(c, io, &resp_buf, 2_000);
+    try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(std.mem.endsWith(u8, resp, "\r\n\r\ncomputed"));
+}
+
+test "T11.10 canceled/disconnect errors under recovery+logger emit zero bytes (no spurious 200 OK)" {
+    const mw = @import("middleware.zig");
+
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var seen_err: ?anyerror = null;
+    const LogCap = struct {
+        err_ptr: *?anyerror,
+        fn onLog(raw_ctx: ?*anyopaque, entry: mw.LogEntry) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            self.err_ptr.* = entry.err;
+        }
+    };
+    var lcap: LogCap = .{ .err_ptr = &seen_err };
+    const lcfg: mw.LoggerConfig = .{ .io = io, .log_fn = LogCap.onLog, .ctx = &lcap };
+
+    var router = Router.Router.init(testing.allocator, .{});
+    defer router.deinit();
+    try router.use(mw.logger(&lcfg));
+    try router.use(mw.recovery());
+    try router.get("/drop", handler_mod.handler(struct {
+        fn run(_: *http_io.Request, _: *http_io.Response) !void {
+            return error.ConnectionResetByPeer;
+        }
+    }.run));
+    var compiled = try router.compile();
+    defer compiled.deinit();
+
+    var listener = try listenLoopback(io);
+    defer listener.deinit(io);
+
+    var srv = try Server.init(testing.allocator, io, &compiled, .{});
+    defer srv.deinit();
+
+    var srv_ctx: ServerThreadCtx = .{ .server = &srv, .listener = &listener };
+    const srv_thread = try std.Thread.spawn(.{}, ServerThreadCtx.run, .{&srv_ctx});
+    defer {
+        srv.shutdown();
+        srv_thread.join();
+    }
+
+    const c = try listener.socket.address.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer c.close(io);
+    try sendAll(c, io, "GET /drop HTTP/1.1\r\nHost: localhost\r\n\r\n", 2_000);
+    var resp_buf: [512]u8 = undefined;
+    const resp = try readHttpResponse(c, io, &resp_buf, 2_000);
+    try testing.expectEqual(@as(usize, 0), resp.len);
+    try testing.expectEqual(@as(?anyerror, error.ConnectionResetByPeer), seen_err);
 }

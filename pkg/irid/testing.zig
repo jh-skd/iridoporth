@@ -22,11 +22,15 @@ pub const TestResponse = struct {
     /// Parsed from `raw` response bytes; slices borrow directly from `raw`.
     headers: header_mod.HeaderList,
     /// Slice into `raw` containing the response body bytes after `\r\n\r\n`.
+    /// Note: for chunked responses (`sendStream(..., null, ...)`), this contains
+    /// raw HTTP chunk-framed bytes without decoding.
     body: []u8,
     /// Owned full raw HTTP response bytes emitted by the router.
     raw: []u8,
+    headers_sent: bool,
     bytes_written: u64,
     keep_alive: bool,
+    err: ?anyerror = null,
 
     pub fn deinit(self: *TestResponse) void {
         self.allocator.free(self.raw);
@@ -97,22 +101,40 @@ pub fn perform(
     var req = http_io.Request.init(&http_req, opts.max_body_bytes);
     const initial_keep_alive = http_req.head.keep_alive and opts.keep_alive;
     var res = http_io.Response.init(&out_aw.writer, http_req.head.version, http_req.head.method, initial_keep_alive);
+    var caught_err: ?anyerror = null;
+    var aborted = false;
 
     if (req.expectStatus() == .invalid) {
         res.keep_alive = false;
         _ = res.status(.expectation_failed);
         try res.text("Expectation Failed\n");
     } else {
-        router.serveRequest(&req, &res, arena.allocator());
-        if (!res.headers_sent) {
+        router.serveRequest(&req, &res, arena.allocator()) catch |err| {
+            caught_err = err;
+            res.keep_alive = false;
+            switch (err) {
+                error.Canceled, error.BrokenPipe, error.ConnectionResetByPeer, error.WriteFailed => {
+                    aborted = true;
+                },
+                else => {
+                    if (!res.headers_sent) {
+                        res.resetDraft();
+                        _ = res.status(.internal_server_error);
+                        res.text("Internal Server Error\n") catch {};
+                    }
+                    aborted = true;
+                },
+            }
+        };
+        if (!aborted and !res.headers_sent) {
             res.empty(res.status_code) catch {
                 res.keep_alive = false;
             };
         }
     }
 
-    const drained = req.finishKeepAlive(opts.max_drain_bytes);
-    const final_keep_alive = res.keep_alive and drained and http_server.reader.state == .ready;
+    const drained = if (aborted) false else req.finishKeepAlive(opts.max_drain_bytes);
+    const final_keep_alive = !aborted and res.keep_alive and drained and http_server.reader.state == .ready;
 
     const raw = try out_aw.toOwnedSlice();
     errdefer allocator.free(raw);
@@ -125,8 +147,10 @@ pub fn perform(
         .headers = parsed.headers,
         .body = parsed.body,
         .raw = raw,
+        .headers_sent = res.headers_sent,
         .bytes_written = res.bytes_written,
         .keep_alive = final_keep_alive,
+        .err = caught_err,
     };
 }
 
@@ -297,5 +321,63 @@ test "testing.perform round-trips GET/POST with headers, body, arena values, and
 
         try testing.expectEqual(std.http.Status.not_found, resp.status);
         try testing.expect(resp.keep_alive);
+    }
+}
+
+test "testing.perform propagates disconnect/canceled errors without spurious 200 OK" {
+    const testing = std.testing;
+    const mw = @import("middleware.zig");
+    const handler_mod = @import("handler.zig");
+
+    var seen_err: ?anyerror = null;
+    const LogCap = struct {
+        err_ptr: *?anyerror,
+        fn onLog(raw_ctx: ?*anyopaque, entry: mw.LogEntry) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            self.err_ptr.* = entry.err;
+        }
+    };
+    var lcap: LogCap = .{ .err_ptr = &seen_err };
+    const lcfg: mw.LoggerConfig = .{ .io = testing.io, .log_fn = LogCap.onLog, .ctx = &lcap };
+
+    var router = Router.Router.init(testing.allocator, .{});
+    defer router.deinit();
+    try router.use(mw.logger(&lcfg));
+    try router.use(mw.recovery());
+    try router.get("/cancel", handler_mod.handler(struct {
+        fn run(_: *http_io.Request, _: *http_io.Response) !void {
+            return error.Canceled;
+        }
+    }.run));
+    try router.get("/boom", handler_mod.handler(struct {
+        fn run(_: *http_io.Request, _: *http_io.Response) !void {
+            return error.UnexpectedBoom;
+        }
+    }.run));
+
+    var compiled = try router.compile();
+    defer compiled.deinit();
+
+    // 1. Canceled is re-thrown past recovery, logged, and emits zero bytes.
+    {
+        var resp = try perform(testing.allocator, &compiled, .{ .target = "/cancel" });
+        defer resp.deinit();
+        try testing.expect(!resp.headers_sent);
+        try testing.expectEqual(@as(usize, 0), resp.raw.len);
+        try testing.expect(!resp.keep_alive);
+        try testing.expectEqual(@as(?anyerror, error.Canceled), resp.err);
+        try testing.expectEqual(@as(?anyerror, error.Canceled), seen_err);
+    }
+
+    // 2. Non-transport error is converted to generic 500 by recovery and logged as 500.
+    {
+        seen_err = null;
+        var resp = try perform(testing.allocator, &compiled, .{ .target = "/boom" });
+        defer resp.deinit();
+        try testing.expect(resp.headers_sent);
+        try testing.expectEqual(std.http.Status.internal_server_error, resp.status);
+        try testing.expect(std.mem.find(u8, resp.body, "UnexpectedBoom") == null);
+        try testing.expectEqual(@as(?anyerror, null), resp.err);
+        try testing.expectEqual(@as(?anyerror, null), seen_err);
     }
 }

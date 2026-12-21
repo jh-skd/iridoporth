@@ -13,6 +13,7 @@ const server_mod = @import("Server.zig");
 
 pub const Request = http_io.Request;
 pub const Response = http_io.Response;
+pub const ResponseError = http_io.ResponseError;
 
 pub const Header = header.Header;
 pub const HeaderList = header.HeaderList;
@@ -37,6 +38,7 @@ pub const MethodSet = router_mod.MethodSet;
 
 pub const Server = server_mod.Server;
 pub const ServerConfig = server_mod.ServerConfig;
+pub const ConfigError = server_mod.ConfigError;
 
 // ---------------------------------------------------------------------------
 // Defaults
@@ -61,6 +63,7 @@ pub const CacheRule = static.CacheRule;
 pub const AssetEntry = static.AssetEntry;
 pub const AssetIndex = static.AssetIndex;
 pub const AssetStore = static.AssetStore;
+pub const ServeOutcome = static.ServeOutcome;
 
 // ---------------------------------------------------------------------------
 // Compat (temporary Zig 0.17.1 stdlib workarounds)
@@ -68,6 +71,7 @@ pub const AssetStore = static.AssetStore;
 
 pub const compat = struct {
     pub const http_write = @import("compat/http_write.zig");
+    pub const Framing = http_write.Framing;
     pub const io_deadline = @import("compat/io_deadline.zig");
 };
 
