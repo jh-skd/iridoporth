@@ -1,0 +1,43 @@
+# Changelog
+
+按 commit hash 倒序记录对外用法、配置、行为变更与重要限制（首个 tag 前无发布段）。
+
+## `c697bdf`
+
+- `Server` 新增 `ConfigError.InvalidConfig` 校验与 `read_body_timeout_ms`（默认 `15_000`）；写超时改为首写懒激活以避开慢 handler 计算耗时
+- `Server` 停机改用单一 `ShutdownSignal` 状态与 `active_connections` + `drained_event`（满载 `concurrent_limit == max_connections` 时不再跳过宽限期），移除 `ShutdownCloseWriter`
+- `Server` 与 `testing.perform` 统一作为错误传播最终边界：取消/断连不再误发 `200 OK`；`testing.TestResponse` 补充 `headers_sent` 与 `err`
+
+## `3cef630`
+
+- `Router` 新增顶层 `useFallback(mw)` 责任链（仅在 `.not_found` 时按 `global -> fallback -> not_found` 执行）；`CompiledRouter.serveRequest` 改为 `anyerror!void` 传播错误
+- `middleware.recoveryWith` 重抛 `Canceled` / `BrokenPipe` / `ConnectionResetByPeer` / `WriteFailed`；`middleware.logger` 的 `LogEntry` 新增 `err` 并捕获重抛下游错误
+- `AssetIndex.build` 打开 `root_path` 自身改为允许符号链接（内部子目录与文件仍严格禁用 `follow_symlinks = false`）；`AssetStore` 新增 `tryServePath`、`serveWildcard`、`serveMiddleware` 与 `spaFallbackMiddleware`，修复未命中路径误返 `405`
+
+## `b9d057f`
+
+- `Response` 新增 `appendHeader` 与全构建模式 `HeadersAlreadySent` 防护，并支持直接注入只读 `shutdown_signal` 在 `sendHead` 写出 `connection: close`
+- `Next` 补充只读 `allocator()`；`bind` / `bindMiddleware` 明确 `LIFETIME` 显式生命周期注释
+- `Request.body_state`、`ShutdownSignal.state` 与 `compat/http_write.Framing` 收敛冗余 bool 标志；`DeadlineWriter` 支持 `armLazyTimeoutMs`
+
+## `108f4ff`
+
+- 新增 `Server` 运行时（`ServerConfig`）：基于 `Io.Semaphore`（`accept` 前背压）与 `Io.Group.concurrent` 提供有界并发；按连接复用 `ArenaAllocator`（`arena_retain_limit`）；对超大头、畸形请求与未知 `Expect` 返回 `431` / `400` / `417` 并关闭连接；`shutdown()` 经 shutdown pipe 即时唤醒空闲 keep-alive 连接并在 `shutdown_grace_ms` 内等待或取消在途任务
+- 新增无网络进程内测试驱动 `testing.perform`，支持直接驱动 `CompiledRouter` 并校验状态码、响应头、正文与 keep-alive
+
+## `ebb73ec`
+
+- 新增非泛型 `Router`（初始零中间件）与 `CompiledRouter.match` 纯查询；通过 `RouterOptions` 显式暴露并可覆盖 `defaults.notFound` / `defaults.methodNotAllowed`；`404`/`405` 统一经过全局中间件，`405` 预填确定序 RFC 9110 `Allow` 头，自动将 `HEAD` 派发至 `GET`
+- 新增按需装配工具中间件 `middleware`：`recovery`（`500` 安全兜底，不暴露内部错误名）、`logger`（读 body 前栈上快照并转义截断路径）、`securityHeaders`（默认 `nosniff`、`strict-origin-when-cross-origin`、`DENY`）
+- 新增静态托管 `static`（`AssetIndex` / `AssetStore`）：预索引跳过符号链接，流式读取启用 `follow_symlinks = false` 与 `resolve_beneath = true`；仅索引命中调用方 `MimeTable` 白名单的文件；支持 `CacheRule` 最长前缀匹配、强 `ETag`/`304`、双内存阈值流式回退、基于 `Accept: text/html` 的 `serveSpaFallback`，以及短锁引用计数原子热切换
+
+## `d36e4b0`
+
+- 新增非泛型 `Handler`、`Middleware`、`Next` 与编译期校验绑定工具 `handler` / `bind` / `middleware` / `bindMiddleware`（强制指针参数与 const 安全，按签名显式透传 `arena`）
+- 新增 `Request` / `Response` 并通过 `compat/http_write.zig` 自控 HTTP/1.x 响应序列化：全构建模式（含 Release）校验响应头、大小写无关惰性 `Expect: 100-continue`、合规 `204`/`304`/`HEAD` 语义与有界 keep-alive 排空；沿用 `std.http` 读取 body 后请求头切片失效契约
+
+## `0076911`
+
+- 新增 `build.zig` 注册仓内 `irid` 模块与 `zig build test` 入口
+- 新增协议值类型与空默认白名单：`header.HeaderList`（全构建模式 RFC 9110 校验）、`path`（`Params`、`splitTarget`、`normalizeStaticPath`）与 `mime.MimeTable`（默认空表，零内置映射与黑名单）
+- 新增 `compat/io_deadline.zig`（`ShutdownSignal`、`DeadlineReader`、`DeadlineWriter`）：提供绝对 deadline 读写超时与停机唤醒；**限制**：受 Zig `0.17.1` 上游 `Io.Batch` 与 `netWritePosix` 实现限制，当前超时驱动仅支持 POSIX `Io.Threaded`
