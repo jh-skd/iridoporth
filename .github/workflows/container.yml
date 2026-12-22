@@ -7,11 +7,14 @@ on:
     branches:
       - main
     # GitHub Actions applies `paths` only to `main` pushes; `v*` tag pushes always trigger.
+    # Keep in sync with all container/ops recipe files; any new ops-side file
+    # must be added here and covered by the read-only container smoke test below.
     paths:
       - Dockerfile
       - .dockerignore
       - compose.yaml
       - scripts/fetch-zig.sh
+      - .github/workflows/container.yml
   workflow_dispatch:
 
 permissions:
@@ -19,34 +22,75 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
+  check:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
   container:
+    needs: check
+    if: ${{ always() && !cancelled() && (needs.check.result == 'success' || needs.check.result == 'skipped') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           lfs: true
 
-      - name: Setup Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build container image
-        uses: docker/build-push-action@v6
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
         with:
-          context: .
-          load: true
-          push: false
-          tags: iridoporth:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=ci,enable=${{ !startsWith(github.ref, 'refs/tags/v') }}
+          labels: |
+            org.opencontainers.image.licenses=MIT
 
-      - name: Smoke test container
+      - name: Validate generated image tags
+        env:
+          META_TAGS: ${{ steps.meta.outputs.tags }}
         shell: bash
         run: |
           set -euo pipefail
+          if [[ -z "${META_TAGS//[$'\r\n ']}" ]]; then
+            echo "No image tags produced by docker/metadata-action for ref ${GITHUB_REF} (expected SemVer vX.Y.Z for v* tags)." >&2
+            exit 1
+          fi
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
+
+      - name: Smoke test container
+        env:
+          META_TAGS: ${{ steps.meta.outputs.tags }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          smoke_image="$(printf '%s\n' "$META_TAGS" | head -n1)"
 
           docker run -d \
             --name iridoporth-smoke \
@@ -54,7 +98,7 @@ jobs:
             --cap-drop=ALL \
             --security-opt=no-new-privileges \
             -p 127.0.0.1:8080:8080 \
-            iridoporth:ci
+            "$smoke_image"
 
           ready=false
           for _ in $(seq 1 20); do
@@ -100,3 +144,23 @@ jobs:
       - name: Cleanup smoke container
         if: always()
         run: docker rm -f iridoporth-smoke || true
+
+      - name: Login to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified image to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          META_TAGS: ${{ steps.meta.outputs.tags }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            docker push "$tag"
+          done <<< "$META_TAGS"
