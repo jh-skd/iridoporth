@@ -2,6 +2,11 @@
 
 按 tag 倒序记录对外用法、配置、行为变更与重要限制。
 
+## `3e278d1`
+
+- **破坏性变更**：移除 `compose.yaml`，新增 [`deploy/quadlet/iridoporth.container`](deploy/quadlet/iridoporth.container) 作为唯一的 Podman 5 / `systemd` 部署配方（追踪 `ghcr.io/jh-skd/iridoporth:0.1`、`AutoUpdate=registry`、只读根文件系统、`DropCapability=ALL`、`NoNewPrivileges=true`、监听 `127.0.0.1:8080:8080`）。
+- `.github/workflows/container.yml` 的 `on.push.paths` 切换为 `deploy/quadlet/iridoporth.container` 并新增 Quadlet 单元静态校验；`.dockerignore` 改为忽略 `deploy`。
+
 ## v0.1.0 (2026-12-22)
 
 ### 核心能力

@@ -24,7 +24,8 @@
 - `web/`：前端应用、设计系统原语（`src/design-system/`）、双语/主题状态与校验门禁（天空 `.webp` 经 `.gitattributes` 走 Git LFS）
 - `scripts/dev.ts` / `scripts/dev.test.ts`：零依赖双进程开发与单进程生产形态运行编排器及单测
 - `scripts/fetch-zig.sh`：容器构建用 Zig 社区镜像拉取与 `minisign` 验签脚本
-- `Dockerfile` / `.dockerignore` / `compose.yaml`：Podman / Docker 兼容三阶段并行构建至 `scratch`（含 LFS 指针防呆）与最小只读运行编排
+- `Dockerfile` / `.dockerignore`：Podman / Docker 兼容三阶段并行构建至 `scratch`（含 LFS 指针防呆）
+- `deploy/quadlet/`：Podman 5 Quadlet 生产常驻单元（`iridoporth.container`）
 - `.github/workflows/`：`ci.yml`（`main` 快速门禁、`linux-musl` 交叉编译与 `workflow_call` 复用入口）与 `container.yml`（`linux/amd64` 只读冒烟、双架构（`linux/amd64` / `linux/arm64`）容器构建与 `v*` tag GHCR 自动发布）
 - `.env.example`：服务端环境变量配置模板
 - `docs/`：常驻架构与专题文档
@@ -52,16 +53,19 @@ lefthook validate
 lefthook run pre-commit
 ```
 
-容器一键构建与只读启动（兼容 Docker Compose）：
+本地容器构建与只读验证（兼容 Docker；Linux / Podman 5 生产部署使用 `deploy/quadlet/iridoporth.container`）：
 
 ```sh
-podman compose up --build
+podman build -t iridoporth:local .
+podman run --rm -p 127.0.0.1:8080:8080 \
+  --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  iridoporth:local
 ```
 
 CI 与发布工作流：
 
 - `ci.yml`：在 `push` `main`、`workflow_call` 与手动触发时运行 `zig build setup`、`zig build check` 及 `x86_64`/`aarch64-linux-musl` 静态交叉编译验证。
-- `container.yml`：在 `v*` tag、`main` 上容器/运维配方路径变更及手动触发时运行；所有运行先构建并完成 `linux/amd64` 只读容器冒烟（`/healthz`、`GET /` + CSP、`GET /api/nonexistent` `404`）；非 tag 运行继续校验 `linux/amd64,linux/arm64` 双架构构建（仅 `main` 写入双架构 GHA Buildx 缓存）；仅 `v*` tag 前置调用 `ci.yml`，并在冒烟通过后直接推送 `linux/amd64,linux/arm64` 多架构清单至 `ghcr.io/jh-skd/iridoporth`（正式 SemVer 推 `{{version}}`、`{{major}}.{{minor}}`、`latest`；预发布 tag 不覆盖浮动标签）。
+- `container.yml`：在 `v*` tag、`main` 上容器/运维配方路径变更及手动触发时运行；所有运行先静态校验 `deploy/quadlet/iridoporth.container`，再构建并完成 `linux/amd64` 只读容器冒烟（`/healthz`、`GET /` + CSP、`GET /api/nonexistent` `404`）；非 tag 运行继续校验 `linux/amd64,linux/arm64` 双架构构建（仅 `main` 写入双架构 GHA Buildx 缓存）；仅 `v*` tag 前置调用 `ci.yml`，并在冒烟通过后直接推送 `linux/amd64,linux/arm64` 多架构清单至 `ghcr.io/jh-skd/iridoporth`（正式 SemVer 推 `{{version}}`、`{{major}}.{{minor}}`、`latest`；预发布 tag 不覆盖浮动标签）。
 - 维护约束：后续新增或修改任何容器 / 运维侧文件时，必须同步纳入 `.github/workflows/container.yml` 的 `on.push.paths` 并由其只读容器冒烟测试覆盖。
 
 ## 文档索引
