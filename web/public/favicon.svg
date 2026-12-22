@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <title>Iridoporth</title>
+  <style>
+    .mark-stroke {
+      stroke: #0a0a0a;
+    }
+    @media (prefers-color-scheme: dark) {
+      .mark-stroke {
+        stroke: #fafafa;
+      }
+    }
+  </style>
+  <rect class="mark-stroke" x="6" y="2" width="20" height="28" rx="10" stroke-width="2" />
+  <path class="mark-stroke" d="M11.5 11.5C11.5 8.5 13.5 6.5 16 6" stroke-width="1.6" stroke-linecap="round" opacity="0.55" />
+  <path class="mark-stroke" d="M7.5 21.5C12.2 19.2 19.8 19.2 24.5 21.5" stroke-width="1.75" stroke-linecap="round" />
+</svg>
