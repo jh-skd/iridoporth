@@ -2,6 +2,25 @@
 
 按 commit hash 倒序记录对外用法、配置、行为变更与重要限制（首个 tag 前无发布段）。
 
+## `8941ada`
+
+- 新增两层克制 GitHub Actions CI：`.github/workflows/ci.yml`（`push` `main` + 手动触发，使用 `mlugg/setup-zig@v2` 与 `oven-sh/setup-bun@v2` 读取仓内版本 SSOT，执行 `zig build setup`、`zig build check` 及 `x86_64`/`aarch64-linux-musl` 静态交叉编译验证）与 `.github/workflows/container.yml`（`v*` tag、容器配方路径变更及手动触发，执行多阶段镜像构建与只读容器 `/healthz`、`/`、`/api/nonexistent` 冒烟）
+
+## `b7c9695`
+
+- 新增 `.bun-version`（锁定 `1.4.5`）与最小 Podman / Docker 通用 `compose.yaml`（`127.0.0.1:8080:8080`、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`）
+- `Dockerfile` 升级为标准 OCI 三阶段并行构建：`web-builder`（`docker.io/oven/bun:1.4.5-slim`，含 `.webp` Git LFS 指针防呆校验）+ `server-builder`（`docker.io/library/alpine:3.25` 调用 `zig build build:server`）→ `FROM scratch` 只读 `/srv/www` 与 `/data`
+- 修复 `.dockerignore` 漏忽略 `web/node_modules` 的问题（改为 `**/node_modules`），并补充忽略 `web/.vitest-cache`、`web/coverage`、`compose.yaml`、`.github`、`.bun-version`
+
+## `7df8e7c`
+
+- `lefthook.yml` 升级为双层门禁：保留 `conventional-commit` 与 `private-paths`，`pre-commit` 补齐 `lfs-pointers` 与按路径 `glob` 触发的 `zig build lint:server` / `zig build lint:web`；新增 `pre-push` 调用 `zig build check`（依托 `lefthook` 原生托管 `git lfs pre-push`）
+
+## `b81579a`
+
+- **破坏性变更**：`build.zig` 重构为顶层动词 + `:` 作用域 DAG（`build:server`/`build:web`、`setup`、`fmt`、`lint`、`test`、`check`、`dev`、`run`）；默认 `zig build` 改为前后端全量构建（纯后端构建请使用 `zig build build:server`）；`zig build run` 改为全量构建后按 `.env` 单进程托管 `web/dist`（裸启动可直接运行 `./zig-out/bin/iridoporth`）
+- 移除 `scripts/dev.sh`，新增零依赖 `scripts/dev.ts` 与 `scripts/dev.test.ts`（挂入 `test:scripts` 与 `check`），支持双进程联退与信号优雅停机；`web/vite.config.ts` 新增 `/healthz` 与 `/api` 开发代理
+
 ## `ef334fa`
 
 - 新增 `.gitattributes` 追踪 `*.webp` 走 Git LFS，并新增 `web/` v0.1.0 前端工程与治理基线（Vite + React 19 + TypeScript + Tailwind CSS v4 + `radix-ui` / `cva` / `clsx` / `tailwind-merge` + Biome `2.6.11` + Vitest）：提供单一验证命令 `cd web && bun run check`（`tsc --noEmit` + `biome check` + `vitest run` + `vite build`），通过 `@theme { --color-*: initial; }` 编译期禁用字面色板、`noRestrictedImports` 封禁业务层直调 `radix-ui`、`assetsInlineLimit: 0` 与魔数单测防止 LFS 指针静默内联、关闭生产 sourcemap
