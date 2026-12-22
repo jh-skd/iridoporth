@@ -6,8 +6,13 @@ data
 docs
 *.md
 .DS_Store
-node_modules
+**/node_modules
 web/dist
+web/.vitest-cache
+web/coverage
 scripts/*
 !scripts/fetch-zig.sh
 lefthook.yml
+compose.yaml
+.github
+.bun-version
