@@ -52,3 +52,4 @@ lefthook run pre-commit
 - [ROADMAP.md](ROADMAP.md)：项目里程碑与验收标准真相源
 - [CHANGELOG.md](CHANGELOG.md)：对外用法、配置、行为变更与限制记录
 - [docs/irid.md](docs/irid.md)：`irid` 轻量 HTTP 基座架构原则、能力契约与边界
+- [docs/irid_refactor_memo.md](docs/irid_refactor_memo.md)：`irid` 后续重构备忘（仅在用户明确要求时查阅，常规任务无需读取）
