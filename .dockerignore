@@ -8,5 +8,6 @@ docs
 .DS_Store
 node_modules
 web/dist
-scripts
+scripts/*
+!scripts/fetch-zig.sh
 lefthook.yml
