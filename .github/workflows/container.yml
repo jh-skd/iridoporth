@@ -1,0 +1,102 @@
+name: Container
+
+on:
+  push:
+    tags:
+      - "v*"
+    branches:
+      - main
+    # GitHub Actions applies `paths` only to `main` pushes; `v*` tag pushes always trigger.
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - compose.yaml
+      - scripts/fetch-zig.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: iridoporth:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test container
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker run -d \
+            --name iridoporth-smoke \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            -p 127.0.0.1:8080:8080 \
+            iridoporth:ci
+
+          ready=false
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 0.5
+          done
+
+          if [[ "$ready" != "true" ]]; then
+            echo "Container failed /healthz check within 10s" >&2
+            docker logs iridoporth-smoke >&2 || true
+            exit 1
+          fi
+
+          root_headers="$(curl -sS -D - -o /dev/null http://127.0.0.1:8080/)"
+          root_status="$(printf '%s\n' "$root_headers" | awk 'NR==1 {print $2}')"
+          if [[ "$root_status" != "200" ]]; then
+            echo "Expected HTTP 200 for GET /, got ${root_status}" >&2
+            printf '%s\n' "$root_headers" >&2
+            docker logs iridoporth-smoke >&2 || true
+            exit 1
+          fi
+          if ! printf '%s\n' "$root_headers" | grep -iq '^content-type:.*text/html'; then
+            echo "Missing text/html Content-Type header on GET /" >&2
+            printf '%s\n' "$root_headers" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$root_headers" | grep -iq '^content-security-policy:'; then
+            echo "Missing Content-Security-Policy header on GET /" >&2
+            printf '%s\n' "$root_headers" >&2
+            exit 1
+          fi
+
+          api_status="$(curl -sS -o /dev/null -w '%{http_code}' -H 'Accept: text/html' http://127.0.0.1:8080/api/nonexistent)"
+          if [[ "$api_status" != "404" ]]; then
+            echo "Expected HTTP 404 for GET /api/nonexistent, got ${api_status}" >&2
+            docker logs iridoporth-smoke >&2 || true
+            exit 1
+          fi
+
+      - name: Cleanup smoke container
+        if: always()
+        run: docker rm -f iridoporth-smoke || true
