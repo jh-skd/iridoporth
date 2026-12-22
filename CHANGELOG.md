@@ -2,6 +2,11 @@
 
 按 commit hash 倒序记录对外用法、配置、行为变更与重要限制（首个 tag 前无发布段）。
 
+## `f15811c`
+
+- `.github/workflows/ci.yml` 新增 `workflow_call` 复用入口，供发布流程在推送镜像前强制执行全量 `zig build check`
+- `.github/workflows/container.yml` 升级为单架构 `linux/amd64` GHCR 发布工作流：仅 `v*` tag 在 `ci.yml` 门禁与只读冒烟通过后推送 `ghcr.io/jh-skd/iridoporth`（`{{version}}`、`{{major}}.{{minor}}`、`latest`，预发布跳过浮动标签）；校验非空 SemVer 标签防呆；仅 `main` 写入 `type=gha` Buildx 缓存避免 tag 死缓存；`on.push.paths` 纳入自身并要求后续新增运维侧文件同步覆盖冒烟
+
 ## `8941ada`
 
 - 新增两层克制 GitHub Actions CI：`.github/workflows/ci.yml`（`push` `main` + 手动触发，使用 `mlugg/setup-zig@v2` 与 `oven-sh/setup-bun@v2` 读取仓内版本 SSOT，执行 `zig build setup`、`zig build check` 及 `x86_64`/`aarch64-linux-musl` 静态交叉编译验证）与 `.github/workflows/container.yml`（`v*` tag、容器配方路径变更及手动触发，执行多阶段镜像构建与只读容器 `/healthz`、`/`、`/api/nonexistent` 冒烟）
