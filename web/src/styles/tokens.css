@@ -1,0 +1,166 @@
+@theme {
+  --color-*: initial;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+  --ease-optical: cubic-bezier(0.22, 1, 0.36, 1);
+  --tracking-display: var(--irido-tracking-display);
+  --font-sans: var(--irido-font-sans);
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@theme inline {
+  --color-bg: var(--irido-bg);
+  --color-surface: var(--irido-surface);
+  --color-surface-subtle: var(--irido-surface-subtle);
+  --color-surface-elevated: var(--irido-surface-elevated);
+  --color-fg: var(--irido-fg);
+  --color-fg-muted: var(--irido-fg-muted);
+  --color-fg-subtle: var(--irido-fg-subtle);
+  --color-border: var(--irido-border);
+  --color-border-strong: var(--irido-border-strong);
+  --color-accent: var(--irido-accent);
+  --color-accent-fg: var(--irido-accent-fg);
+  --color-scrim: var(--irido-scrim);
+}
+
+@custom-variant dark {
+  &:where([data-theme="dark"], [data-theme="dark"] *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:where(
+      :root:not([data-theme="light"]),
+      :root:not([data-theme="light"]) *
+    ) {
+      @slot;
+    }
+  }
+}
+
+:root {
+  color-scheme: light dark;
+  --irido-bg: #faf9f7;
+  --irido-surface: #ffffff;
+  --irido-surface-subtle: #f2f0ec;
+  --irido-surface-elevated: #fcfbf9;
+  --irido-fg: #0a0a0a;
+  --irido-fg-muted: #52525b;
+  --irido-fg-subtle: #666670;
+  --irido-border: rgba(10, 10, 10, 0.1);
+  --irido-border-strong: rgba(10, 10, 10, 0.48);
+  --irido-accent: #0a0a0a;
+  --irido-accent-fg: #faf9f7;
+  --irido-scrim: rgba(10, 10, 10, 0.36);
+  --irido-scrollbar-track: #f2f0ec;
+  --irido-scrollbar-thumb: #666670;
+
+  --irido-sky-fallback-dawn: linear-gradient(
+    180deg,
+    #1f2438 0%,
+    #52415c 45%,
+    #c9836a 82%,
+    #e6be9a 100%
+  );
+  --irido-sky-fallback-day: linear-gradient(
+    180deg,
+    #1c3f6e 0%,
+    #3d70a6 48%,
+    #8eb8dc 84%,
+    #d4e4f1 100%
+  );
+  --irido-sky-fallback-dusk: linear-gradient(
+    180deg,
+    #14192e 0%,
+    #413454 44%,
+    #a8564c 80%,
+    #df9862 100%
+  );
+  --irido-sky-fallback-night: linear-gradient(
+    180deg,
+    #04060d 0%,
+    #0b1122 50%,
+    #161f38 85%,
+    #252d47 100%
+  );
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --irido-bg: #000000;
+  --irido-surface: #0b0b0c;
+  --irido-surface-subtle: #161618;
+  --irido-surface-elevated: #1c1c1f;
+  --irido-fg: #fafafa;
+  --irido-fg-muted: #a8a8b3;
+  --irido-fg-subtle: #8c8c96;
+  --irido-border: rgba(255, 255, 255, 0.12);
+  --irido-border-strong: rgba(255, 255, 255, 0.46);
+  --irido-accent: #fafafa;
+  --irido-accent-fg: #0a0a0a;
+  --irido-scrim: rgba(0, 0, 0, 0.65);
+  --irido-scrollbar-track: #161618;
+  --irido-scrollbar-thumb: #8c8c96;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --irido-bg: #000000;
+    --irido-surface: #0b0b0c;
+    --irido-surface-subtle: #161618;
+    --irido-surface-elevated: #1c1c1f;
+    --irido-fg: #fafafa;
+    --irido-fg-muted: #a8a8b3;
+    --irido-fg-subtle: #8c8c96;
+    --irido-border: rgba(255, 255, 255, 0.12);
+    --irido-border-strong: rgba(255, 255, 255, 0.46);
+    --irido-accent: #fafafa;
+    --irido-accent-fg: #0a0a0a;
+    --irido-scrim: rgba(0, 0, 0, 0.65);
+    --irido-scrollbar-track: #161618;
+    --irido-scrollbar-thumb: #8c8c96;
+  }
+}
+
+html,
+html[lang="en"] {
+  --irido-font-sans:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --irido-tracking-display: -0.03em;
+  --irido-leading-body: 1.55;
+}
+
+html[lang="zh-CN"] {
+  --irido-font-sans:
+    "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei",
+    sans-serif;
+  --irido-tracking-display: 0.02em;
+  --irido-leading-body: 1.72;
+}
+
+::selection {
+  background-color: var(--irido-accent);
+  color: var(--irido-accent-fg);
+}
+
+/* Keep scrollbar-color static; animating it triggers flickering in WebKit. */
+:root {
+  scrollbar-color: var(--irido-scrollbar-thumb) var(--irido-scrollbar-track);
+}
+
+@media (forced-colors: active) {
+  :root {
+    --irido-bg: Canvas;
+    --irido-surface: Canvas;
+    --irido-fg: CanvasText;
+    --irido-fg-muted: CanvasText;
+    --irido-fg-subtle: GrayText;
+    --irido-border: CanvasText;
+    --irido-border-strong: CanvasText;
+    --irido-accent: Highlight;
+    --irido-accent-fg: HighlightText;
+  }
+}

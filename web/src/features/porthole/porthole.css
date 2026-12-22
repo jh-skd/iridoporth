@@ -1,0 +1,201 @@
+.porthole-stage {
+  --porthole-px: 0px;
+  --porthole-py: 0px;
+  --porthole-glint-x: 35%;
+  --porthole-glint-y: 25%;
+  --porthole-glint-opacity: 0;
+  animation: porthole-stage-in 560ms var(--ease-optical) both;
+}
+
+.porthole-frame {
+  position: relative;
+  aspect-ratio: 32 / 52;
+  border-radius: 9999px;
+  padding: 7px;
+  background: linear-gradient(
+    160deg,
+    color-mix(in oklab, var(--color-fg) 14%, var(--color-surface)) 0%,
+    color-mix(in oklab, var(--color-fg) 6%, var(--color-bg)) 46%,
+    color-mix(in oklab, var(--color-fg) 11%, var(--color-surface)) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklab, var(--color-fg) 24%, transparent),
+    inset 0 -1px 1px color-mix(in oklab, var(--color-scrim) 28%, transparent),
+    0 18px 36px -14px color-mix(in oklab, var(--color-scrim) 42%, transparent),
+    0 6px 14px -6px color-mix(in oklab, var(--color-scrim) 26%, transparent);
+}
+
+.porthole-aperture {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: 32 / 52;
+  border-radius: 9999px;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.porthole-sky-fallback--dawn {
+  background: var(--irido-sky-fallback-dawn);
+}
+
+.porthole-sky-fallback--day {
+  background: var(--irido-sky-fallback-day);
+}
+
+.porthole-sky-fallback--dusk {
+  background: var(--irido-sky-fallback-dusk);
+}
+
+.porthole-sky-fallback--night {
+  background: var(--irido-sky-fallback-night);
+}
+
+/* Pointer parallax lives on the wrapper so the keyframe scale never conflicts on transform. */
+.porthole-sky-layer {
+  position: absolute;
+  inset: 0;
+  transform: translate3d(var(--porthole-px), var(--porthole-py), 0);
+  transition: transform 240ms var(--ease-optical);
+  will-change: transform;
+}
+
+.porthole-sky-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scale(1.08);
+  animation: porthole-sky-breathe 14s ease-in-out infinite;
+  will-change: transform;
+}
+
+.porthole-glint {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(
+    circle at var(--porthole-glint-x) var(--porthole-glint-y),
+    color-mix(in oklab, var(--color-fg) 42%, transparent) 0%,
+    color-mix(in oklab, var(--color-fg) 12%, transparent) 26%,
+    transparent 62%
+  );
+  mix-blend-mode: soft-light;
+  opacity: var(--porthole-glint-opacity);
+  transition: opacity 280ms var(--ease-optical);
+}
+
+.porthole-bezel {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 1px color-mix(in oklab, var(--color-fg) 14%, transparent),
+    inset 0 12px 24px color-mix(in oklab, var(--color-scrim) 34%, transparent),
+    inset 0 -8px 18px color-mix(in oklab, var(--color-scrim) 24%, transparent),
+    inset 0 2px 6px color-mix(in oklab, var(--color-scrim) 30%, transparent);
+}
+
+.porthole-flank {
+  position: relative;
+  aspect-ratio: 16 / 52;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: calc(0.55 + var(--porthole-glint-opacity) * 0.22);
+  transition: opacity 320ms var(--ease-optical);
+}
+
+.porthole-flank--left {
+  -webkit-mask-image: linear-gradient(
+    to left,
+    var(--color-fg) 0%,
+    transparent 92%
+  );
+  mask-image: linear-gradient(to left, var(--color-fg) 0%, transparent 92%);
+}
+
+.porthole-flank--right {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    var(--color-fg) 0%,
+    transparent 92%
+  );
+  mask-image: linear-gradient(to right, var(--color-fg) 0%, transparent 92%);
+}
+
+.porthole-flank-arc {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 200%;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in oklab, var(--color-fg) 16%, transparent);
+  box-shadow: inset 0 0 18px
+    color-mix(in oklab, var(--color-scrim) 24%, transparent);
+  animation: porthole-flank-breathe 16s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.porthole-flank--left .porthole-flank-arc {
+  right: 38%;
+}
+
+.porthole-flank--right .porthole-flank-arc {
+  left: 38%;
+}
+
+@keyframes porthole-stage-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes porthole-sky-breathe {
+  0%,
+  100% {
+    transform: scale(1.08);
+  }
+  50% {
+    transform: scale(1.115);
+  }
+}
+
+@keyframes porthole-flank-breathe {
+  0%,
+  100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+@media (forced-colors: active) {
+  .porthole-frame {
+    border: 1px solid CanvasText;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .porthole-stage,
+  .porthole-sky-layer,
+  .porthole-sky-img,
+  .porthole-glint,
+  .porthole-flank,
+  .porthole-flank-arc {
+    animation: none;
+    transition: none;
+    will-change: auto;
+  }
+
+  .porthole-sky-layer {
+    transform: none;
+  }
+}

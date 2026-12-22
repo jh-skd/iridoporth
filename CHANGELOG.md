@@ -2,6 +2,12 @@
 
 按 commit hash 倒序记录对外用法、配置、行为变更与重要限制（首个 tag 前无发布段）。
 
+## `ef334fa`
+
+- 新增 `.gitattributes` 追踪 `*.webp` 走 Git LFS，并新增 `web/` v0.1.0 前端工程与治理基线（Vite + React 19 + TypeScript + Tailwind CSS v4 + `radix-ui` / `cva` / `clsx` / `tailwind-merge` + Biome `2.6.11` + Vitest）：提供单一验证命令 `cd web && bun run check`（`tsc --noEmit` + `biome check` + `vitest run` + `vite build`），通过 `@theme { --color-*: initial; }` 编译期禁用字面色板、`noRestrictedImports` 封禁业务层直调 `radix-ui`、`assetsInlineLimit: 0` 与魔数单测防止 LFS 指针静默内联、关闭生产 sourcemap
+- 新增中英双语（`en` / `zh-CN`，`satisfies` 编译期防漏译）、明暗双风格（静态 `<meta name="color-scheme" content="light dark">` + `data-theme` 智能两态切换 + 跨标签同步 + 外置 `/theme-init.js` 满足后端 `script-src 'self'` CSP），以及单 DOM 响应式顶栏 `AppShell`（含 Skip link、可扩展导航位且无空 `<nav>`）与极简 404 页
+- 新增四时段舷窗 Home 落地页（晨曦/白昼/黄昏/夜空 WebP、加载前渐变占位、桌面精细指针 `rAF` 光学视差与高光、完整 `prefers-reduced-motion` 支持、可选中标题与中英副标题），显式去掉机舱氛围光晕与 Blog / Gallery 占位页；本周期未改动 `build.zig`、`Dockerfile`、`scripts/dev.sh` 与 `lefthook.yml`
+
 ## `4190002`
 
 - 新增 `scripts/fetch-zig.sh` 并更新 `.dockerignore`（放行该脚本）：按 Zig 官方社区镜像流程随机轮询 `community-mirrors.txt`（附带 `?source=iridoporth-docker`），强制执行 `minisign` 公钥验签与 trusted comment `file:` 防降级校验，失败后回退 `ziglang.org`（同校验）
