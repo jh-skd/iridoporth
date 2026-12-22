@@ -20,6 +20,7 @@
 - `pkg/irid/`：零依赖 HTTP/1.x 基座（核心、兜底、中间件、静态托管、测试驱动与 `compat/` 上游绕路）
 - `server/`：`iridoporth` 业务服务入口（`main`、`config`、`logging`、`app`、`signal`、`handlers/`）
 - `scripts/dev.sh`：本地后端直启脚本（前端工作区补齐后扩展为双进程）
+- `scripts/fetch-zig.sh`：容器构建用 Zig 社区镜像拉取与 `minisign` 验签脚本
 - `Dockerfile` / `.dockerignore`：后端静态 `linux-musl` `scratch` 打包（前端补齐后扩展为多阶段）
 - `.env.example`：服务端环境变量配置模板
 - `docs/`：常驻架构与专题文档

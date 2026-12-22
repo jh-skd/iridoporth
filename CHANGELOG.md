@@ -2,6 +2,11 @@
 
 按 commit hash 倒序记录对外用法、配置、行为变更与重要限制（首个 tag 前无发布段）。
 
+## `4190002`
+
+- 新增 `scripts/fetch-zig.sh` 并更新 `.dockerignore`（放行该脚本）：按 Zig 官方社区镜像流程随机轮询 `community-mirrors.txt`（附带 `?source=iridoporth-docker`），强制执行 `minisign` 公钥验签与 trusted comment `file:` 防降级校验，失败后回退 `ziglang.org`（同校验）
+- `Dockerfile` 构建阶段升级为全限定 `docker.io/library/alpine:3.25` 并调用 `scripts/fetch-zig.sh`；运行阶段 `/srv/www` 与 `/data` 收紧为 `0:0` 只读目录（`0755`），移除 `--chown=65532:65532`
+
 ## `7bc01b0`
 
 - 修复 `pkg/irid/compat/io_deadline.zig` 在 `linux-musl` 无 libc 目标下 `sendmsg` 返回值类型不兼容问题（支持静态 `aarch64-linux-musl` / `x86_64-linux-musl` 交叉编译）
