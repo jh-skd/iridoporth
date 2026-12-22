@@ -12,7 +12,7 @@ on:
     paths:
       - Dockerfile
       - .dockerignore
-      - compose.yaml
+      - deploy/quadlet/iridoporth.container
       - scripts/fetch-zig.sh
       - .github/workflows/container.yml
   workflow_dispatch:
@@ -41,6 +41,40 @@ jobs:
         uses: actions/checkout@v4
         with:
           lfs: true
+
+      - name: Validate Quadlet unit
+        shell: bash
+        run: |
+          set -euo pipefail
+          unit="deploy/quadlet/iridoporth.container"
+          test -f "$unit"
+          repo_lower="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          for line in \
+            '[Unit]' \
+            '[Container]' \
+            '[Service]' \
+            '[Install]' \
+            'AutoUpdate=registry' \
+            'PublishPort=127.0.0.1:8080:8080' \
+            'ReadOnly=true' \
+            'DropCapability=ALL' \
+            'NoNewPrivileges=true' \
+            'Restart=on-failure' \
+            'WantedBy=multi-user.target default.target'; do
+            grep -Fqx "$line" "$unit" || {
+              echo "Missing expected Quadlet line: $line" >&2
+              exit 1
+            }
+          done
+          grep -Eq "^Image=ghcr\\.io/${repo_lower}:[0-9]+\\.[0-9]+(\\.[0-9]+)?$" "$unit" || {
+            echo "Image= must point to ghcr.io/${repo_lower}:<major>.<minor>[.<patch>]" >&2
+            exit 1
+          }
+          # Bracketed delimiters avoid tripping lefthook's literal private-paths regex on this check.
+          if grep -Eq '^HealthCmd=|^EnvironmentFile=|file://[/]|[/]Users/|[/]home/|[~]/' "$unit"; then
+            echo "Forbidden directive or non-portable path found in $unit" >&2
+            exit 1
+          fi
 
       - name: Extract image metadata
         id: meta

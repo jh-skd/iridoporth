@@ -1,0 +1,33 @@
+# Podman 5 Quadlet unit for iridoporth (rootless or rootful).
+# Install (rootless):
+#   mkdir -p "$HOME/.config/containers/systemd"
+#   cp deploy/quadlet/iridoporth.container "$HOME/.config/containers/systemd/"
+#   loginctl enable-linger "$USER"
+#   systemctl --user daemon-reload
+#   systemctl --user start iridoporth.service
+# Optional automatic patch updates (tracks the 0.1 floating tag):
+#   systemctl --user enable --now podman-auto-update.timer
+
+[Unit]
+Description=iridoporth web server
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=ghcr.io/jh-skd/iridoporth:0.1
+AutoUpdate=registry
+PublishPort=127.0.0.1:8080:8080
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+# Optional overrides (container defaults: 0.0.0.0:8080, /srv/www, 64, info):
+# Environment=IRIDOPORTH_LOG_LEVEL=info
+# Environment=IRIDOPORTH_MAX_CONNS=64
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target default.target

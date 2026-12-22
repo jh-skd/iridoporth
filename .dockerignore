@@ -13,6 +13,6 @@ web/coverage
 scripts/*
 !scripts/fetch-zig.sh
 lefthook.yml
-compose.yaml
+deploy
 .github
 .bun-version
