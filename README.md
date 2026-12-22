@@ -12,7 +12,7 @@
 
 ## 快速开始
 
-### 使用 GHCR 预构建镜像（`linux/amd64`）
+### 使用 GHCR 预构建镜像（`linux/amd64` / `linux/arm64`）
 
 ```sh
 podman run --rm -p 127.0.0.1:8080:8080 \

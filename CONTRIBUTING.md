@@ -25,7 +25,7 @@
 - `scripts/dev.ts` / `scripts/dev.test.ts`：零依赖双进程开发与单进程生产形态运行编排器及单测
 - `scripts/fetch-zig.sh`：容器构建用 Zig 社区镜像拉取与 `minisign` 验签脚本
 - `Dockerfile` / `.dockerignore` / `compose.yaml`：Podman / Docker 兼容三阶段并行构建至 `scratch`（含 LFS 指针防呆）与最小只读运行编排
-- `.github/workflows/`：`ci.yml`（`main` 快速门禁、`linux-musl` 交叉编译与 `workflow_call` 复用入口）与 `container.yml`（单架构 `linux/amd64` 容器构建、只读冒烟与 `v*` tag GHCR 自动发布）
+- `.github/workflows/`：`ci.yml`（`main` 快速门禁、`linux-musl` 交叉编译与 `workflow_call` 复用入口）与 `container.yml`（`linux/amd64` 只读冒烟、双架构（`linux/amd64` / `linux/arm64`）容器构建与 `v*` tag GHCR 自动发布）
 - `.env.example`：服务端环境变量配置模板
 - `docs/`：常驻架构与专题文档
 
@@ -61,7 +61,7 @@ podman compose up --build
 CI 与发布工作流：
 
 - `ci.yml`：在 `push` `main`、`workflow_call` 与手动触发时运行 `zig build setup`、`zig build check` 及 `x86_64`/`aarch64-linux-musl` 静态交叉编译验证。
-- `container.yml`：在 `v*` tag、`main` 上容器/运维配方路径变更及手动触发时运行；仅 `v*` tag 会前置调用 `ci.yml`，并以单架构 `linux/amd64` 完成一次构建（仅 `main` 写入 GHA Buildx 缓存）、只读容器冒烟（`/healthz`、`GET /` + CSP、`GET /api/nonexistent` `404`）通过后自动推送 `ghcr.io/jh-skd/iridoporth`（正式 SemVer 推 `{{version}}`、`{{major}}.{{minor}}`、`latest`；预发布 tag 不覆盖浮动标签）。
+- `container.yml`：在 `v*` tag、`main` 上容器/运维配方路径变更及手动触发时运行；所有运行先构建并完成 `linux/amd64` 只读容器冒烟（`/healthz`、`GET /` + CSP、`GET /api/nonexistent` `404`）；非 tag 运行继续校验 `linux/amd64,linux/arm64` 双架构构建（仅 `main` 写入双架构 GHA Buildx 缓存）；仅 `v*` tag 前置调用 `ci.yml`，并在冒烟通过后直接推送 `linux/amd64,linux/arm64` 多架构清单至 `ghcr.io/jh-skd/iridoporth`（正式 SemVer 推 `{{version}}`、`{{major}}.{{minor}}`、`latest`；预发布 tag 不覆盖浮动标签）。
 - 维护约束：后续新增或修改任何容器 / 运维侧文件时，必须同步纳入 `.github/workflows/container.yml` 的 `on.push.paths` 并由其只读容器冒烟测试覆盖。
 
 ## 文档索引

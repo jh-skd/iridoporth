@@ -13,10 +13,9 @@
 
 - 统一 `build.zig` 动词 + `:` 作用域 DAG（`build:server`/`build:web`、`setup`、`fmt`、`lint`、`test`、`check`、`dev`、`run`）与零依赖 `scripts/dev.ts` 双进程开发编排。
 - 三阶段并行 `Dockerfile`（Zig 社区镜像与 `minisign` 验签、Git LFS 指针防呆）构建至只读非 root `scratch` 镜像，配套最小 `compose.yaml` 与 `.env.example`。
-- 双层 `lefthook` 门禁与 GitHub Actions `ci.yml` / `container.yml`：`v*` tag 在全量 `zig build check` 与只读容器冒烟通过后，自动推送单架构 `linux/amd64` 镜像至 `ghcr.io/jh-skd/iridoporth`（`{{version}}`、`{{major}}.{{minor}}`、`latest`，预发布跳过浮动标签）。
+- 双层 `lefthook` 门禁与 GitHub Actions `ci.yml` / `container.yml`：`v*` tag 在全量 `zig build check` 与只读容器冒烟通过后，自动推送 `linux/amd64` 与 `linux/arm64` 双架构镜像至 `ghcr.io/jh-skd/iridoporth`（`{{version}}`、`{{major}}.{{minor}}`、`latest`，预发布跳过浮动标签）。
 - 新增 MIT [`LICENSE`](LICENSE) 与用户向 [`README.md`](README.md)。
 
 ### 已知限制
 
 - 受 Zig `0.17.1` 上游 `Io.Batch` 与 `netWritePosix` 实现限制，`pkg/irid` 超时驱动当前仅支持 POSIX `Io.Threaded`。
-- GHCR 自动发布镜像当前仅提供 `linux/amd64` 架构。
