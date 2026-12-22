@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - name: Setup workspace dependencies
+        run: zig build setup
+
+      - name: Run verification gate
+        run: zig build check
+
+      - name: Build server (x86_64-linux-musl)
+        run: zig build build:server -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
+
+      - name: Build server (aarch64-linux-musl)
+        run: zig build build:server -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe

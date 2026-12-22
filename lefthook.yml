@@ -21,3 +21,27 @@ pre-commit:
           echo "$hits" >&2
           exit 1
         fi
+    lfs-pointers:
+      run: |
+        git -c core.quotePath=false diff --cached --name-only --diff-filter=ACM | while IFS= read -r f; do
+          [ -n "$f" ] || continue
+          case "$(git check-attr filter -- "$f")" in
+            *": filter: lfs")
+              git show ":$f" 2>/dev/null | head -n1 | grep -qx 'version https://git-lfs.github.com/spec/v1' || {
+                echo "Staged file must be stored as a Git LFS pointer: $f" >&2
+                exit 1
+              }
+              ;;
+          esac
+        done
+    lint-server:
+      glob: "{build.zig,build.zig.zon,pkg/**/*.zig,server/**/*.zig}"
+      run: zig build lint:server
+    lint-web:
+      glob: "web/**"
+      run: zig build lint:web
+
+pre-push:
+  commands:
+    check:
+      run: zig build check
