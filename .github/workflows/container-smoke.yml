@@ -1,12 +1,9 @@
-name: Container
+name: Container Smoke
 
 on:
   push:
-    tags:
-      - "v*"
     branches:
       - main
-    # GitHub Actions applies `paths` only to `main` pushes; `v*` tag pushes always trigger.
     # Keep in sync with all container/ops recipe files; any new ops-side file
     # must be added here and covered by the read-only container smoke test below.
     paths:
@@ -14,28 +11,27 @@ on:
       - .dockerignore
       - deploy/quadlet/iridoporth.container
       - scripts/fetch-zig.sh
-      - .github/workflows/container.yml
+      - .github/workflows/container-smoke.yml
+  workflow_call:
+    inputs:
+      skip-multiarch-verify:
+        description: Skip push:false multi-arch build when called by container-publish
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+  # Distinct prefix prevents colliding with caller concurrency groups under workflow_call.
+  group: container-smoke-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
-  check:
-    if: startsWith(github.ref, 'refs/tags/v')
-    uses: ./.github/workflows/ci.yml
-
-  container:
-    needs: check
-    if: ${{ always() && !cancelled() && (needs.check.result == 'success' || needs.check.result == 'skipped') }}
+  smoke:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -73,31 +69,6 @@ jobs:
           # Bracketed delimiters avoid tripping lefthook's literal private-paths regex on this check.
           if grep -Eq '^HealthCmd=|^EnvironmentFile=|file://[/]|[/]Users/|[/]home/|[~]/' "$unit"; then
             echo "Forbidden directive or non-portable path found in $unit" >&2
-            exit 1
-          fi
-
-      - name: Extract image metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          flavor: |
-            latest=auto
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=ci,enable=${{ !startsWith(github.ref, 'refs/tags/v') }}
-          labels: |
-            org.opencontainers.image.licenses=MIT
-
-      - name: Validate generated image tags
-        env:
-          META_TAGS: ${{ steps.meta.outputs.tags }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -z "${META_TAGS//[$'\r\n ']}" ]]; then
-            echo "No image tags produced by docker/metadata-action for ref ${GITHUB_REF} (expected SemVer vX.Y.Z for v* tags)." >&2
             exit 1
           fi
 
@@ -174,7 +145,7 @@ jobs:
         run: docker rm -f iridoporth-smoke || true
 
       - name: Verify multi-arch build and update main cache
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ inputs.skip-multiarch-verify != true }}
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -183,23 +154,3 @@ jobs:
           provenance: false
           cache-from: type=gha
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
-
-      - name: Login to GitHub Container Registry
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push multi-arch image to GHCR
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: false
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
