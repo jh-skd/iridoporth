@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -12,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
+  cancel-in-progress: true
 
 jobs:
   check:
