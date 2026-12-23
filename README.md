@@ -31,13 +31,25 @@ podman run --rm -p 127.0.0.1:8080:8080 \
 | `IRIDOPORTH_MAX_CONNS` | 有界并发连接上限（`1..=4096`） | `64` |
 | `IRIDOPORTH_LOG_LEVEL` | 日志级别（`debug` / `info` / `warn` / `err`） | `info` |
 
-### 本地编排构建
+### 使用 Podman Quadlet 常驻运行（systemd）
+
+将仓内 [`deploy/quadlet/iridoporth.container`](deploy/quadlet/iridoporth.container) 安装到 rootless `systemd --user`（默认追踪 `0.1` 补丁标签，含只读与最小权限加固）：
 
 ```sh
-podman compose up --build
+mkdir -p "$HOME/.config/containers/systemd"
+cp deploy/quadlet/iridoporth.container "$HOME/.config/containers/systemd/"
+loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user start iridoporth.service
 ```
 
-兼容 Docker Compose。源码开发、构建校验与贡献指引请见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+如需自动跟进 `0.1.x` 镜像更新，可额外启用：
+
+```sh
+systemctl --user enable --now podman-auto-update.timer
+```
+
+源码开发、构建校验与贡献指引请见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 ## 许可证
 
