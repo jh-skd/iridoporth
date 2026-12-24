@@ -14,5 +14,5 @@ scripts/*
 !scripts/fetch-zig.sh
 lefthook.yml
 deploy
-.github
+.forgejo
 .bun-version

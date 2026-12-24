@@ -26,7 +26,7 @@
 - `scripts/fetch-zig.sh`：容器构建用 Zig 社区镜像拉取与 `minisign` 验签脚本
 - `Dockerfile` / `.dockerignore`：Podman / Docker 兼容三阶段并行构建至 `scratch`（含 LFS 指针防呆）
 - `deploy/quadlet/`：Podman 5 Quadlet 生产常驻单元（`iridoporth.container`）
-- `.github/workflows/`：`ci.yml`（`main` 快速门禁与 `linux-musl` 交叉编译）、`container-smoke.yml`（Quadlet 校验、`linux/amd64` 只读冒烟、双架构校验/缓存刷新与 `workflow_call` 复用入口）与 `container-publish.yml`（`v*` tag 冒烟门禁后推送双架构镜像至 GHCR）
+- `.forgejo/workflows/`：`ci.yml`（`main` 快速门禁与 `linux-musl` 交叉编译）、`container-smoke.yml`（Quadlet 校验、`linux/arm64` 只读冒烟、双架构构建校验与 `workflow_call` 复用入口）与 `container-publish.yml`（`v*` tag 冒烟门禁后推送双架构镜像至 Quay.io）
 - `.env.example`：服务端环境变量配置模板
 - `docs/`：常驻架构与专题文档
 
@@ -62,12 +62,12 @@ podman run --rm -p 127.0.0.1:8080:8080 \
   iridoporth:local
 ```
 
-CI 与发布工作流：
+CI 与发布工作流（Codeberg Actions，运行于自建 `arm64-node22` 与 `arm64-podman` runner）：
 
-- `ci.yml`：在 `push` `main` 与手动触发时运行 `zig build setup`、`zig build check` 及 `x86_64`/`aarch64-linux-musl` 静态交叉编译验证。
-- `container-smoke.yml`：在 `main` 上容器/运维配方路径变更、`workflow_call` 与手动触发时运行（仅 `contents: read`）；静态校验 `deploy/quadlet/iridoporth.container` 并完成 `linux/amd64` 只读容器冒烟（`/healthz`、`GET /` + CSP、`GET /api/nonexistent` `404`）；默认继续校验 `linux/amd64,linux/arm64` 双架构构建（仅 `main` 写入双架构 GHA Buildx 缓存，`workflow_call` 可传 `skip-multiarch-verify: true` 跳过）。
-- `container-publish.yml`：仅在 `v*` tag 推送时运行；先调用 `container-smoke.yml`（跳过空跑双架构）完成只读容器冒烟，通过后以独立 `publish` job（独占 `packages: write`）推送 `linux/amd64,linux/arm64` 多架构清单至 `ghcr.io/jh-skd/iridoporth`（正式 SemVer 推 `{{version}}`、`{{major}}.{{minor}}`、`latest`；预发布 tag 不覆盖浮动标签）。
-- 维护约束：后续新增或修改任何容器 / 运维侧文件时，必须同步纳入 `.github/workflows/container-smoke.yml` 的 `on.push.paths` 并由其只读容器冒烟测试覆盖。
+- `ci.yml`：在 `push` `main` 与手动触发时于 `arm64-node22` 安装 `git-lfs`，运行 `zig build setup`、`zig build check` 及 `x86_64`/`aarch64-linux-musl` 静态交叉编译验证。
+- `container-smoke.yml`：在 `main` 上容器/运维配方路径变更、`workflow_call` 与手动触发时于 `arm64-podman` 运行（仅 `contents: read`）；静态校验 `deploy/quadlet/iridoporth.container` 并使用 Buildah/Podman 完成 `linux/arm64` 临时回环端口只读容器冒烟（`/healthz`、`GET /` + CSP、`GET /api/nonexistent` `404`）；默认继续构建并校验 `linux/amd64,linux/arm64` 双架构 manifest（`workflow_call` 可传 `skip-multiarch-verify: true` 跳过）。
+- `container-publish.yml`：仅在 `v*` tag 推送时运行；先调用 `container-smoke.yml`（跳过重复双架构校验）完成只读容器冒烟，通过后于 `arm64-podman` 以 Buildah 构建 `linux/amd64,linux/arm64` 多架构 OCI 清单并推送至 `quay.io/jh-skd/iridoporth`（正式 SemVer 推 `{{version}}`、`{{major}}.{{minor}}`、`latest`；预发布 tag 不覆盖浮动标签）。
+- 维护约束：后续新增或修改任何容器 / 运维侧文件时，必须同步纳入 `.forgejo/workflows/container-smoke.yml` 的 `on.push.paths` 并由其只读容器冒烟测试覆盖。
 
 ## 文档索引
 
