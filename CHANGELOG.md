@@ -2,6 +2,11 @@
 
 按 tag 倒序记录对外用法、配置、行为变更与重要限制。
 
+## `8a21e75`
+
+- CI 全量迁至 Codeberg Actions（[`.forgejo/workflows/`](.forgejo/workflows/)），移除 `.github/workflows/`；常规校验运行于自建 `arm64-node22`，容器冒烟与发布运行于 `arm64-podman`（Buildah/Podman 原生构建 `linux/amd64,linux/arm64`，冒烟改用临时回环端口）。
+- **破坏性变更**：发布镜像仓库与 [`deploy/quadlet/iridoporth.container`](deploy/quadlet/iridoporth.container) 从 `ghcr.io/jh-skd/iridoporth` 切换为 `quay.io/jh-skd/iridoporth`（需配置 `QUAY_USERNAME` / `QUAY_PASSWORD`）；`.dockerignore` 改为忽略 `.forgejo`。
+
 ## `be86897`
 
 - 拆分 `.github/workflows/container.yml` 为 [`container-smoke.yml`](.github/workflows/container-smoke.yml)（`main` 容器/部署路径只读冒烟与双架构缓存刷新，仅 `contents: read`）与 [`container-publish.yml`](.github/workflows/container-publish.yml)（仅 `v*` tag 触发，前置调用 `container-smoke.yml` 后推送双架构镜像至 GHCR，独占 `packages: write`）；`ci.yml` 移除 `workflow_call`，发版不再重跑日常 CI。
