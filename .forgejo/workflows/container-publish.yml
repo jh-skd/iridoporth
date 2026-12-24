@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: container-publish-${{ github.ref }}
+  group: container-publish-${{ forgejo.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -29,7 +29,7 @@ jobs:
 
       - name: Extract image metadata
         id: meta
-        uses: https://github.com/docker/metadata-action@v5
+        uses: https://data.forgejo.org/docker/metadata-action@v5
         with:
           flavor: |
             latest=auto
@@ -47,18 +47,18 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "${META_TAGS//[$'\r\n ']}" ]]; then
-            echo "No image tags produced by docker/metadata-action for ref ${GITHUB_REF} (expected SemVer vX.Y.Z for v* tags)." >&2
+            echo "No image tags produced by docker/metadata-action for ref ${FORGEJO_REF} (expected SemVer vX.Y.Z for v* tags)." >&2
             exit 1
           fi
           tags_space="$(printf '%s\n' "$META_TAGS" | tr '\r\n' '  ' | xargs)"
           for t in $tags_space; do
             podman manifest rm "localhost/iridoporth:${t}" 2>/dev/null || podman rmi -f "localhost/iridoporth:${t}" 2>/dev/null || true
           done
-          printf 'tags=%s\n' "$tags_space" >> "$GITHUB_OUTPUT"
+          printf 'tags=%s\n' "$tags_space" >> "$FORGEJO_OUTPUT"
 
       - name: Build multi-arch image
         id: build
-        uses: https://github.com/redhat-actions/buildah-build@v2
+        uses: https://data.forgejo.org/redhat-actions/buildah-build@v2
         with:
           image: iridoporth
           tags: ${{ steps.tags.outputs.tags }}
@@ -68,20 +68,14 @@ jobs:
           layers: true
           oci: true
 
-      - name: Login to Quay.io
-        uses: https://github.com/redhat-actions/podman-login@v1
-        with:
-          registry: quay.io
-          username: ${{ secrets.QUAY_USERNAME }}
-          password: ${{ secrets.QUAY_PASSWORD }}
-          logout: true
-
       - name: Push multi-arch image to Quay.io
-        uses: https://github.com/redhat-actions/push-to-registry@v2
+        uses: https://data.forgejo.org/redhat-actions/push-to-registry@v2
         with:
           image: ${{ steps.build.outputs.image }}
           tags: ${{ steps.build.outputs.tags }}
-          registry: quay.io/${{ github.repository_owner }}
+          registry: quay.io/${{ forgejo.repository_owner }}
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
 
       - name: Cleanup local release manifests
         if: always()

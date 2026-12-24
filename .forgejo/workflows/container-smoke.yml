@@ -26,8 +26,8 @@ permissions:
 
 concurrency:
   # Distinct prefix prevents colliding with caller concurrency groups under workflow_call.
-  group: container-smoke-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+  group: container-smoke-${{ forgejo.ref }}
+  cancel-in-progress: ${{ forgejo.ref == 'refs/heads/main' }}
 
 jobs:
   smoke:
@@ -44,7 +44,7 @@ jobs:
           set -euo pipefail
           unit="deploy/quadlet/iridoporth.container"
           test -f "$unit"
-          repo_lower="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          repo_lower="$(printf '%s' "$FORGEJO_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           for line in \
             '[Unit]' \
             '[Container]' \
@@ -80,7 +80,7 @@ jobs:
           podman rmi -f localhost/iridoporth:smoke 2>/dev/null || true
 
       - name: Build smoke image (linux/arm64)
-        uses: https://github.com/redhat-actions/buildah-build@v2
+        uses: https://data.forgejo.org/redhat-actions/buildah-build@v2
         with:
           image: iridoporth
           tags: smoke
@@ -167,7 +167,7 @@ jobs:
 
       - name: Verify multi-arch build (linux/amd64,linux/arm64)
         if: ${{ inputs.skip-multiarch-verify != true }}
-        uses: https://github.com/redhat-actions/buildah-build@v2
+        uses: https://data.forgejo.org/redhat-actions/buildah-build@v2
         with:
           image: iridoporth
           tags: smoke-multiarch
