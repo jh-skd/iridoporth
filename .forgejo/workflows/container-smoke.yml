@@ -1,0 +1,197 @@
+name: Container Smoke
+
+on:
+  push:
+    branches:
+      - main
+    # Keep in sync with all container/ops recipe files; any new ops-side file
+    # must be added here and covered by the read-only container smoke test below.
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - deploy/quadlet/iridoporth.container
+      - scripts/fetch-zig.sh
+      - .forgejo/workflows/container-smoke.yml
+  workflow_call:
+    inputs:
+      skip-multiarch-verify:
+        description: Skip local multi-arch build check when called by container-publish
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Distinct prefix prevents colliding with caller concurrency groups under workflow_call.
+  group: container-smoke-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
+jobs:
+  smoke:
+    runs-on: arm64-podman
+    steps:
+      - name: Checkout repository
+        uses: https://data.forgejo.org/actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Validate Quadlet unit
+        shell: bash
+        run: |
+          set -euo pipefail
+          unit="deploy/quadlet/iridoporth.container"
+          test -f "$unit"
+          repo_lower="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          for line in \
+            '[Unit]' \
+            '[Container]' \
+            '[Service]' \
+            '[Install]' \
+            'AutoUpdate=registry' \
+            'PublishPort=127.0.0.1:8080:8080' \
+            'ReadOnly=true' \
+            'DropCapability=ALL' \
+            'NoNewPrivileges=true' \
+            'Restart=on-failure' \
+            'WantedBy=multi-user.target default.target'; do
+            grep -Fqx "$line" "$unit" || {
+              echo "Missing expected Quadlet line: $line" >&2
+              exit 1
+            }
+          done
+          grep -Eq "^Image=quay\\.io/${repo_lower}:[0-9]+\\.[0-9]+(\\.[0-9]+)?$" "$unit" || {
+            echo "Image= must point to quay.io/${repo_lower}:<major>.<minor>[.<patch>]" >&2
+            exit 1
+          }
+          # Bracketed delimiters avoid tripping lefthook's literal private-paths regex on this check.
+          if grep -Eq '^HealthCmd=|^EnvironmentFile=|file://[/]|[/]Users/|[/]home/|[~]/' "$unit"; then
+            echo "Forbidden directive or non-portable path found in $unit" >&2
+            exit 1
+          fi
+
+      - name: Remove stale local smoke image
+        shell: bash
+        run: |
+          set -euo pipefail
+          podman rm -f iridoporth-smoke 2>/dev/null || true
+          podman rmi -f localhost/iridoporth:smoke 2>/dev/null || true
+
+      - name: Build smoke image (linux/arm64)
+        uses: https://github.com/redhat-actions/buildah-build@v2
+        with:
+          image: iridoporth
+          tags: smoke
+          containerfiles: ./Dockerfile
+          platforms: linux/arm64
+          layers: true
+          oci: true
+
+      - name: Smoke test container
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Use an ephemeral loopback port to avoid colliding with production on 127.0.0.1:8080.
+          podman run -d \
+            --name iridoporth-smoke \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            -p 127.0.0.1:0:8080 \
+            localhost/iridoporth:smoke
+
+          smoke_port="$(podman port iridoporth-smoke 8080/tcp | head -n1 | awk -F: '{print $NF}')"
+          if [[ -z "$smoke_port" || ! "$smoke_port" =~ ^[0-9]+$ ]]; then
+            echo "Failed to resolve ephemeral host port for iridoporth-smoke (got '${smoke_port}')" >&2
+            podman logs iridoporth-smoke >&2 || true
+            exit 1
+          fi
+
+          ready=false
+          for _ in $(seq 1 20); do
+            if curl -fsS "http://127.0.0.1:${smoke_port}/healthz" >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 0.5
+          done
+
+          if [[ "$ready" != "true" ]]; then
+            echo "Container failed /healthz check within 10s" >&2
+            podman logs iridoporth-smoke >&2 || true
+            exit 1
+          fi
+
+          root_headers="$(curl -sS -D - -o /dev/null "http://127.0.0.1:${smoke_port}/")"
+          root_status="$(printf '%s\n' "$root_headers" | awk 'NR==1 {print $2}')"
+          if [[ "$root_status" != "200" ]]; then
+            echo "Expected HTTP 200 for GET /, got ${root_status}" >&2
+            printf '%s\n' "$root_headers" >&2
+            podman logs iridoporth-smoke >&2 || true
+            exit 1
+          fi
+          if ! printf '%s\n' "$root_headers" | grep -iq '^content-type:.*text/html'; then
+            echo "Missing text/html Content-Type header on GET /" >&2
+            printf '%s\n' "$root_headers" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$root_headers" | grep -iq '^content-security-policy:'; then
+            echo "Missing Content-Security-Policy header on GET /" >&2
+            printf '%s\n' "$root_headers" >&2
+            exit 1
+          fi
+
+          api_status="$(curl -sS -o /dev/null -w '%{http_code}' -H 'Accept: text/html' "http://127.0.0.1:${smoke_port}/api/nonexistent")"
+          if [[ "$api_status" != "404" ]]; then
+            echo "Expected HTTP 404 for GET /api/nonexistent, got ${api_status}" >&2
+            podman logs iridoporth-smoke >&2 || true
+            exit 1
+          fi
+
+      - name: Cleanup smoke container and image
+        if: always()
+        shell: bash
+        run: |
+          podman rm -f iridoporth-smoke 2>/dev/null || true
+          podman rmi -f localhost/iridoporth:smoke 2>/dev/null || true
+
+      - name: Remove stale local multi-arch smoke manifest
+        if: ${{ inputs.skip-multiarch-verify != true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          podman manifest rm localhost/iridoporth:smoke-multiarch 2>/dev/null || podman rmi -f localhost/iridoporth:smoke-multiarch 2>/dev/null || true
+
+      - name: Verify multi-arch build (linux/amd64,linux/arm64)
+        if: ${{ inputs.skip-multiarch-verify != true }}
+        uses: https://github.com/redhat-actions/buildah-build@v2
+        with:
+          image: iridoporth
+          tags: smoke-multiarch
+          containerfiles: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          layers: true
+          oci: true
+
+      - name: Verify multi-arch manifest contents
+        if: ${{ inputs.skip-multiarch-verify != true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest_json="$(podman manifest inspect localhost/iridoporth:smoke-multiarch)"
+          for arch in amd64 arm64; do
+            if ! printf '%s\n' "$manifest_json" | grep -Eq "\"architecture\"[[:space:]]*:[[:space:]]*\"${arch}\""; then
+              echo "Multi-arch manifest missing expected architecture: ${arch}" >&2
+              printf '%s\n' "$manifest_json" >&2
+              exit 1
+            fi
+          done
+
+      - name: Cleanup multi-arch smoke manifest
+        if: ${{ always() && inputs.skip-multiarch-verify != true }}
+        shell: bash
+        run: |
+          podman manifest rm localhost/iridoporth:smoke-multiarch 2>/dev/null || podman rmi -f localhost/iridoporth:smoke-multiarch 2>/dev/null || true

@@ -15,18 +15,21 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: arm64-node22
     steps:
+      - name: Install Git LFS
+        run: apt-get update && apt-get install -y --no-install-recommends git-lfs
+
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: https://data.forgejo.org/actions/checkout@v4
         with:
           lfs: true
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: https://github.com/mlugg/setup-zig@v2
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: https://github.com/oven-sh/setup-bun@v2
         with:
           bun-version-file: .bun-version
 
